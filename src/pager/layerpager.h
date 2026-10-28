@@ -1,0 +1,43 @@
+/*
+ * layerpager.h - planned public interface for the LayerPager library.
+ * This is a starting point; change it freely as the design firms up.
+ */
+#ifndef LAYERPAGER_H
+#define LAYERPAGER_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+/* Byte range of one layer inside the GGUF file (from scripts/analysis/gguf_layers.py). */
+typedef struct {
+    int      layer;      /* -1 for non-layer tensors (embeddings, output) */
+    uint64_t file_off;   /* absolute offset in the file */
+    uint64_t len;        /* bytes */
+} lp_range_t;
+
+typedef struct {
+    int    prefetch_depth;   /* layers to load ahead: 1 = i+1, 2 = i+1 and i+2 */
+    int    evict_behind;     /* drop layer i-1 when entering layer i */
+    size_t io_chunk;         /* bytes per O_DIRECT read */
+    int    io_threads;       /* background loader threads */
+} lp_config_t;
+
+typedef struct lp_pager lp_pager_t;
+
+/* Open the model file, build the region, register it with userfaultfd,
+ * and start the fault handler + prefetch threads. Returns the base address
+ * that should replace llama.cpp's mmap of the weight file. */
+lp_pager_t *lp_open(const char *gguf_path, const lp_range_t *ranges, size_t n_ranges,
+                    const lp_config_t *cfg, void **base_out, size_t *len_out);
+
+/* Stop threads, unregister, unmap. */
+void lp_close(lp_pager_t *p);
+
+/* Counters for the benchmark harness. */
+typedef struct {
+    uint64_t faults, prefetch_hits, bytes_read, evictions;
+    uint64_t stall_ns;   /* time the model thread waited on a fault */
+} lp_stats_t;
+void lp_get_stats(const lp_pager_t *p, lp_stats_t *out);
+
+#endif

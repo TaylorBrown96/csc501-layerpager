@@ -1,0 +1,25 @@
+# Build output
+build/
+*.o
+*.so
+*.a
+
+# Model weights (too large for git)
+models/*
+!models/README.md
+*.gguf
+
+# Raw benchmark logs (commit summaries only)
+results/raw/*
+!results/raw/.gitkeep
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
