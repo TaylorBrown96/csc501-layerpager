@@ -45,13 +45,23 @@ about 8.1 tokens/sec generation, 18 tokens/sec prompt.
 - `-c 512`. The default context comes from the model (32k), which sets aside
   about 1.2 GB of KV cache and counts against `memory.max`.
 
-## VM (Ayden's)
+## VM (#1)
 
-Kernel 6.8.0-54-generic (docs say 6.8.0-124; we need to agree on one before the
-full matrix), 4 vCPU, 7.8 GiB RAM, 2 GiB swap (off inside the cgroup scope).
-Repo on the NFS NCSU drive. `models/` and `third_party/llama.cpp/build` are
-symlinks to `~/layerpager-local` on the local ext4 disk, which VCL wipes when
-the reservation ends (re-run `build_llama.sh` and `get_model.sh` after that).
+Both VMs (Taylor's and Ayden's) match:
+
+- Ubuntu 24.04.2 LTS, stock kernel 6.8.0-54-generic (the VCL image's kernel;
+  all experiments use it)
+- 4 vCPU, 7.8 GiB RAM, 2 GiB swap (swap is off inside the cgroup scope:
+  `run_limited.sh` sets `MemorySwapMax=0`)
+- Local disk: 97 GB ext4 on `/dev/mapper/ubuntu-root` (virtio disk)
+- NCSU drive: NFS v4 at `/mnt/ncsudrive/<letter>/<unity id>`, where the repo lives
+
+`models/` and `third_party/llama.cpp/build` are symlinks to `~/layerpager-local`
+on the local ext4 disk, because page cache and O_DIRECT results mean nothing on
+NFS. VCL wipes the local disk when the reservation ends, so after a new
+reservation, re-run `setup_vm.sh`, `build_llama.sh` (about 8 to 9 min) and
+`get_model.sh`. If `setup_vm.sh` hits a dpkg lock right after boot, run
+`sudo systemctl stop apt-daily.service` and retry.
 
 ## First-week check: plain mmap under a cap (#4)
 
