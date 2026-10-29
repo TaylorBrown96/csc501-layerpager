@@ -21,7 +21,7 @@ stays under the limit.
 
 | Item       | Choice |
 |------------|--------|
-| Machine    | Course VCL VM, Ubuntu, Linux 6.8 (6.8.0-124-generic), x86-64, 4 vCPU, 4 to 8 GB RAM |
+| Machine    | Course VCL VM, Ubuntu 24.04, Linux 6.8 (6.8.0-54-generic), x86-64, 4 vCPU, 4 to 8 GB RAM |
 | Workload   | llama.cpp, small 4-bit quantized GGUF model (about 1 to 2 GB), CPU only |
 | Memory cap | cgroup v2 `memory.max` at 25%, 50%, 75% of model size |
 | Baselines  | (1) plain mmap, (2) mmap + `MADV_SEQUENTIAL` / `MADV_WILLNEED` |
@@ -67,7 +67,7 @@ python3 scripts/analysis/gguf_layers.py models/<model>.gguf   # layer byte range
 
 ## Custom kernel (optional)
 
-The main results run on the stock `6.8.0-124-generic` kernel. If we need
+The main results run on the stock `6.8.0-54-generic` kernel. If we need
 tracing in the page fault path, these scripts follow the class guide
 ("How to build and boot your own Linux kernel"):
 
