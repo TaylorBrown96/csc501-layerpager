@@ -2,9 +2,66 @@
 
 Owner: Ayden (with Taylor on experiment runs)
 
-Planned:
-- `drop_caches.sh`   cold-cache reset before every run
-- `run_limited.sh`   cgroup v2 memory cap wrapper (systemd-run scope)
-- `run_matrix.sh`    loops configs x limits x 10 runs, writes `results/raw/`
-- configs: `mmap`, `madvise` (MADV_SEQUENTIAL + MADV_WILLNEED), `layerpager`
-- limits: 25%, 50%, 75% of model file size
+| Script | What it does |
+|--------|--------------|
+| `drop_caches.sh`   | cold-cache reset before every run |
+| `run_limited.sh`   | runs a command under a cgroup v2 memory cap and reports what the cgroup saw |
+| `verify_limit.sh`  | checks that the cap is really enforced (run once per VM) |
+| `run_matrix.sh`    | planned (#11): configs x limits x 10 runs, writes `results/raw/` |
+
+Configs: `mmap`, `madvise` (MADV_SEQUENTIAL + MADV_WILLNEED), `layerpager`.
+Limits: 25%, 50%, 75% of the model file size.
+
+## run_limited.sh
+
+```bash
+scripts/bench/drop_caches.sh
+scripts/bench/run_limited.sh 50% third_party/llama.cpp/build/bin/llama-completion \
+  -m models/qwen2.5-3b-instruct-q4_k_m.gguf -p "The operating system kernel is responsible for" \
+  -n 32 --ignore-eos -t 4 -s 42 -c 512 -no-cnv --no-repack
+```
+
+The limit can be bytes, an IEC size (`512M`, `1.5G`), or a percent of the
+model file (`50%`, computed from the main model; use `-m FILE` for another).
+Every config must use the same limit form so they get the identical byte cap.
+
+How it works:
+- Makes `/sys/fs/cgroup/layerpager-<pid>` with `sudo`, sets `memory.max` to
+  the limit and `memory.swap.max` to 0, moves the command into it, and runs
+  it under `/usr/bin/time -v`.
+- Swap is off so memory pressure shows up as page cache eviction (or an OOM
+  kill), never as swapping. With swap on, the pager's anonymous memory could
+  go to swap while mmap's file pages are just dropped, which isn't a fair
+  comparison.
+- It doesn't use `systemd-run`. A transient scope is deleted as soon as the
+  command exits, so `memory.peak` can't be read afterwards, and an OOM kill
+  stops the whole scope (including `time`). Systemd on the VCL VM has also hung
+  (D-Bus timeouts), which would block every run.
+- The cgroup is removed at the end, and on Ctrl-C.
+
+After the `time -v` output it prints a summary on stderr:
+
+| Key | Meaning |
+|-----|---------|
+| `limit_bytes`  | the cap actually written to `memory.max` |
+| `exit_code`    | the command's exit code (137 = killed). Use this, not `time -v`'s "Exit status", which says 0 for a killed process |
+| `oom_kill`     | processes OOM-killed in the cgroup (`memory.events`). Nonzero means the run is invalid |
+| `max_events`   | times usage hit the cap and the kernel had to reclaim. 0 means the cap never mattered |
+| `peak_bytes`, `peak_mib` | `memory.peak`: the most memory charged to the cgroup, including page cache. Report this, not RSS |
+| `within_limit` | `yes` if `peak_bytes <= limit_bytes` |
+
+The script exits with the command's exit code.
+
+## verify_limit.sh
+
+Run once on each new VM (takes about 10 s):
+
+```
+1. anon under cap (100 MB in 200M)    -> runs, no OOM
+2. anon over cap (400 MB in 200M)     -> OOM-killed: swap is off
+3. file read over cap (2 GB in 200M)  -> finishes, cache reclaimed, no OOM
+4. percent limit                      -> 50% == half the model size
+```
+
+Every test also checks that `memory.peak` stayed at or under the cap.
+It should end with `ALL PASS: memory cap is enforced`.
