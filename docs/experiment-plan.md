@@ -60,6 +60,26 @@ about 8.1 tokens/sec generation, 18 tokens/sec prompt.
   The three values are for the 25 / 50 / 75% caps. `LP_BUDGET` leaves about
   125 MiB of the cap for llama.cpp's own memory.
 
+## Baseline 1: plain mmap (#7)
+
+Stock llama.cpp with default mmap loading. Run with `build/baseline_mmap <pct>%`
+(source `src/tools/baseline_mmap.c`), which drops caches and runs:
+
+```
+scripts/bench/run_limited.sh <pct>% third_party/llama.cpp/build/bin/llama-completion \
+  -m models/qwen2.5-3b-instruct-q4_k_m.gguf -p 'The operating system kernel is responsible for' \
+  -n 32 --ignore-eos -t 4 -s 42 -c 512 -no-cnv --no-repack --load-mode mmap
+```
+
+This llama.cpp version has no `--no-mmap` / `--mlock`; loading is set by
+`--load-mode` (default `auto` = mmap). We pass `--load-mode mmap` explicitly.
+The modes `none`, `mlock`, `mmap+mlock` and `dio` must not be used for this
+baseline.
+
+First run at 50% (cold cache): 0.54 tok/s eval, 207,764 major faults,
+`memory.peak` 1003 MiB (within the cap), no OOM. Generated text is identical
+to the #4 run with the same seed.
+
 ## VM (#1)
 
 Both VMs (Taylor's and Ayden's) match:
