@@ -44,6 +44,10 @@ about 8.1 tokens/sec generation, 18 tokens/sec prompt.
   (see #4).
 - `-c 512`. The default context comes from the model (32k), which sets aside
   about 1.2 GB of KV cache and counts against `memory.max`.
+- Every run goes through `scripts/bench/run_limited.sh <pct>%` after
+  `scripts/bench/drop_caches.sh` (#6). Swap is off in the cgroup. Peak memory
+  is the cgroup's `memory.peak`, and a run with `oom_kill > 0` is invalid.
+  `scripts/bench/verify_limit.sh` checks the cap on a new VM.
 
 ## VM (#1)
 
