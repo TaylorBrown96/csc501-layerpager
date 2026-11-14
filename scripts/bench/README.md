@@ -7,6 +7,7 @@ Owner: Ayden (with Taylor on experiment runs)
 | `drop_caches.sh`   | cold-cache reset before every run |
 | `run_limited.sh`   | runs a command under a cgroup v2 memory cap and reports what the cgroup saw |
 | `verify_limit.sh`  | checks that the cap is really enforced (run once per VM) |
+| `build/baseline_mmap` | baseline 1 (#7): one cold-cache plain-mmap llama.cpp run under a cap. Source in `src/tools/baseline_mmap.c`, built by `make` |
 | `run_matrix.sh`    | planned (#11): configs x limits x 10 runs, writes `results/raw/` |
 
 Configs: `mmap`, `madvise` (MADV_SEQUENTIAL + MADV_WILLNEED), `layerpager`.
@@ -51,6 +52,25 @@ After the `time -v` output it prints a summary on stderr:
 | `within_limit` | `yes` if `peak_bytes <= limit_bytes` |
 
 The script exits with the command's exit code.
+
+## baseline_mmap (baseline 1)
+
+```bash
+make
+build/baseline_mmap 50%     # limit is passed to run_limited.sh: 50%, 1G, bytes
+```
+
+Runs `drop_caches.sh`, then `run_limited.sh <limit>` on stock
+`llama-completion` with the fixed settings from `docs/experiment-plan.md`
+(the `llama_args[]` array in `src/tools/baseline_mmap.c` is the recorded
+command). Works from any directory.
+
+- Writes `results/raw/mmap_<limit>_<timestamp>.log`. The header has the date,
+  kernel, llama.cpp commit, model size, limit and a `# cmd:` line that can be
+  pasted to rerun the exact command.
+- When the run ends it prints llama.cpp's prompt/eval timings, major faults,
+  file system inputs and the `run_limited` summary.
+- Exits with the run's exit code (137 = OOM-killed, the run is invalid).
 
 ## verify_limit.sh
 
