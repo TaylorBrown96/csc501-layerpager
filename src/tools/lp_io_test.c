@@ -9,8 +9,9 @@
  *      plain buffered pread(), with zeros past the end of the file. Guard bytes
  *      around the destination catch writes outside it. Half the reads use a
  *      tiny bounce buffer, so long unaligned reads take many passes.
- *   3. The page cache check itself works: the buffered reads in step 2 must
- *      show up as cached pages.
+ *   3. The page cache check itself works: a buffered read of a page that
+ *      isn't cached must make mincore report it as cached. (Skipped with a
+ *      warning if every page of the file is already cached.)
  *
  * Usage: ./build/lp_io_test <file> [iterations] [seed]
  * Run scripts/bench/drop_caches.sh first, or step 1 has nothing to show.
@@ -214,15 +215,23 @@ int main(int argc, char **argv) {
     }
     printf("%s %ld random reads\n", failures > edge_fail ? "[fail]" : "[ok]", iters);
 
-    /* 3. The buffered reference reads above should have filled the page cache. */
-    size_t later = count_cached();
-    if (after + 64 >= n_pages) {
-        printf("[warn] the file was already fully cached, so the mincore check can't be confirmed here\n");
-    } else if (later <= after) {
-        printf("[fail] mincore never saw cached pages, so step 1 proves nothing\n");
-        failures++;
+    /* 3. The mincore check itself works: a buffered read of a page that isn't
+     *    cached must make mincore report it as cached. */
+    size_t later = count_cached(), idx = SIZE_MAX;
+    for (size_t i = 0; i < n_pages && idx == SIZE_MAX; i++)
+        if (!(vec[i] & 1)) idx = i;
+    if (idx == SIZE_MAX) {
+        printf("[warn] every page of the file is already cached, so the mincore check can't be confirmed here\n");
     } else {
-        printf("[ok] mincore check works: buffered reads raised cached pages %zu -> %zu\n", after, later);
+        if (pread(plain_fd, ref, A, (off_t)(idx * A)) < 0) { perror("pread"); return 2; }
+        count_cached();
+        if (vec[idx] & 1) {
+            printf("[ok] mincore check works: page %zu went from not cached to cached after a buffered read "
+                   "(%zu -> %zu pages cached over the whole test)\n", idx, before, later);
+        } else {
+            printf("[fail] a buffered read of page %zu didn't show up in mincore, so step 1 proves nothing\n", idx);
+            failures++;
+        }
     }
 
     if (failures) { printf("FAIL: %lu failures\n", failures); return 1; }
