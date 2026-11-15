@@ -67,6 +67,9 @@ static void free_pager(lp_pager_t *p) {
     lp_gguf_free(p->tensors, p->n_tensors);
     free(p->trip_off);
     free(p->log);
+    free(p->page_unit);
+    free(p->ext);
+    free(p->unit_pinned);
     free(p);
 }
 
@@ -125,6 +128,8 @@ lp_pager_t *lp_open(const char *gguf_path, const lp_range_t *ranges, size_t n_ra
         p->trip_off[u] = ok ? pg : UINT64_MAX;
         if (ok) p->page_state[pg / LP_PAGE] |= LP_PG_TRIP | LP_PG_ARMED;
     }
+    /* Residency policy (#20): which units stay resident under the budget. */
+    if ((err = lp_policy_init(p)) != 0) goto fail_err;
 
     if ((p->uffd = open_uffd()) < 0) goto fail;
     struct uffdio_api api = { .api = UFFD_API, .features = 0 };

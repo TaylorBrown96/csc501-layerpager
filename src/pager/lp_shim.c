@@ -160,6 +160,10 @@ static void *shim_mmap(void *(*real)(void *, size_t, int, int, int, off_t),
     if (cfg.budget) snprintf(budget, sizeof budget, "%.1f MiB", cfg.budget / 1048576.0);
     fprintf(stderr, "layerpager: serving %s (%zu bytes), budget %s, chunk %zu KiB\n", model_path, flen, budget,
             pager->cfg.io_chunk / 1024);
+    if (pager->policy)
+        fprintf(stderr, "layerpager: resident set: output%s + %d of %d layers pinned (%.1f MiB), the rest streamed\n",
+                pager->unit_pinned[pager->n_layers] ? "" : " (not pinned)", pager->n_pinned_layers, pager->n_layers,
+                pager->pinned_bytes / 1048576.0);
     return base;
 }
 
