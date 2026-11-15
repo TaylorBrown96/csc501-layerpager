@@ -44,17 +44,18 @@ static uint8_t pg_get(const lp_pager_t *p, size_t i) {
 }
 
 static void note_resident(lp_pager_t *p, size_t added) {
-    size_t now = atomic_fetch_add(&p->resident_pages, added) + added;
-    if (now * LP_PAGE > atomic_load(&p->peak_resident))   /* only the handler adds, so no CAS needed */
-        atomic_store(&p->peak_resident, now * LP_PAGE);
+    uint64_t now = (uint64_t)(atomic_fetch_add(&p->resident_pages, added) + added) * LP_PAGE;
+    uint64_t peak = atomic_load(&p->peak_resident);   /* the handler and prefetch workers both add */
+    while (now > peak && !atomic_compare_exchange_weak(&p->peak_resident, &peak, now)) {}
 }
 
-/* Set PRESENT on [off, off + len) and count the pages that weren't present. */
-static void mark_present(lp_pager_t *p, uint64_t off, uint64_t len) {
+/* Set PRESENT on [off, off + len); returns the pages that weren't present. */
+static size_t mark_present(lp_pager_t *p, uint64_t off, uint64_t len) {
     size_t added = 0;
     for (uint64_t o = off; o < off + len; o += LP_PAGE)
         added += !(__atomic_fetch_or(&p->page_state[o / LP_PAGE], LP_PG_PRESENT, __ATOMIC_ACQ_REL) & LP_PG_PRESENT);
     if (added) note_resident(p, added);
+    return added;
 }
 
 static void wake_page(lp_pager_t *p, uint64_t off) {
@@ -68,38 +69,39 @@ static int resident(const lp_pager_t *p, uint64_t off) {
     return mincore(p->base + off, LP_PAGE, &v) == 0 && (v & 1);
 }
 
-/* Install [off, off + len) from src with UFFDIO_COPY. Pages that are already
- * there are skipped (and woken). If llama.cpp unmapped the range meanwhile,
- * the rest is skipped. */
-static int install(lp_pager_t *p, uint64_t off, uint64_t len, const char *src) {
+int lp_install(lp_pager_t *p, uint64_t off, uint64_t len, const char *src, size_t *added) {
+    size_t n = 0;
     while (len > 0) {
         struct uffdio_copy c = {
             .dst = (uintptr_t)p->base + off, .src = (uintptr_t)src, .len = len, .mode = 0,
         };
         if (ioctl(p->uffd, UFFDIO_COPY, &c) == 0) {
-            mark_present(p, off, len);
+            n += mark_present(p, off, len);
             atomic_fetch_add(&p->bytes_filled, len);
+            if (added) *added += n;
             return 0;
         }
         int err = errno;
         uint64_t done = c.copy > 0 ? (uint64_t)c.copy : 0;   /* partial progress before the error */
-        mark_present(p, off, done);
+        n += mark_present(p, off, done);
         atomic_fetch_add(&p->bytes_filled, done);
         off += done;
         src += done;
         len -= done;
         if (err == EAGAIN) continue;            /* partial copy, or the mm was changing: retry the rest */
         if (err == EEXIST) {                    /* someone filled this page already */
-            mark_present(p, off, LP_PAGE);
+            n += mark_present(p, off, LP_PAGE);
             wake_page(p, off);
             off += LP_PAGE;
             src += LP_PAGE;
             len -= LP_PAGE;
             continue;
         }
-        if (err == ENOENT) return 0;            /* range no longer registered: llama.cpp unmapped it */
+        if (err == ENOENT) break;               /* range no longer registered: llama.cpp unmapped it */
+        if (added) *added += n;
         return -err;
     }
+    if (added) *added += n;
     return 0;
 }
 
@@ -110,23 +112,51 @@ static int install(lp_pager_t *p, uint64_t off, uint64_t len, const char *src) {
 static int wants(const lp_pager_t *p, uint64_t off, uint64_t must, int unit) {
     if (off == must) return 1;
     uint8_t st = pg_get(p, off / LP_PAGE);
-    if (st & (LP_PG_GONE | LP_PG_PRESENT | LP_PG_ARMED)) return 0;
+    if (st & (LP_PG_GONE | LP_PG_PRESENT | LP_PG_ARMED | LP_PG_INFLIGHT)) return 0;   /* in flight: a prefetch has it (#19) */
     if (unit >= 0 && p->page_unit && p->page_unit[off / LP_PAGE] != unit && !(st & LP_PG_PINNED)) return 0;
     return 1;
 }
 
+int lp_claim(lp_pager_t *p, size_t pg) {
+    uint8_t old = __atomic_fetch_or(&p->page_state[pg], LP_PG_INFLIGHT, __ATOMIC_ACQ_REL);
+    if (old & LP_PG_INFLIGHT) return 0;   /* someone else is reading it */
+    if (old & (LP_PG_PRESENT | LP_PG_GONE | LP_PG_ARMED)) {
+        __atomic_fetch_and(&p->page_state[pg], (uint8_t)~LP_PG_INFLIGHT, __ATOMIC_ACQ_REL);
+        return 0;
+    }
+    return 1;
+}
+
+void lp_release(lp_pager_t *p, size_t first, size_t end, size_t skip) {
+    for (size_t pg = first; pg < end; pg++)
+        if (pg != skip) __atomic_fetch_and(&p->page_state[pg], (uint8_t)~LP_PG_INFLIGHT, __ATOMIC_ACQ_REL);
+}
+
+/* Take the page at off for this fill: the faulting page always (it isn't
+ * claimed, since a prefetch may already hold it), any other wanted page only
+ * if this fill wins the claim, so a prefetch worker and the handler never
+ * both read it (#19). */
+static int take(lp_pager_t *p, uint64_t off, uint64_t must, int unit) {
+    if (off == must) return 1;
+    return wants(p, off, must, unit) && lp_claim(p, off / LP_PAGE);
+}
+
 int lp_fill(lp_pager_t *p, uint64_t off, uint64_t end, uint64_t must, int unit) {
     while (off < end) {
-        if (!wants(p, off, must, unit)) {
+        if (!take(p, off, must, unit)) {
             off += LP_PAGE;
             continue;
         }
         uint64_t run = off + LP_PAGE;   /* extend over pages that also need filling */
-        while (run < end && wants(p, run, must, unit)) run += LP_PAGE;
+        while (run < end && take(p, run, must, unit)) run += LP_PAGE;
+        size_t skip = (must >= off && must < run) ? must / LP_PAGE : SIZE_MAX;   /* not ours to release */
         int rc = lp_io_read(&p->io, off, run - off, p->fill_buf, NULL, 0);
+        if (rc == 0) {
+            if (off < p->io.size) atomic_fetch_add(&p->bytes_read, (run < p->io.size ? run : p->io.size) - off);
+            rc = lp_install(p, off, run - off, p->fill_buf, NULL);
+        }
+        lp_release(p, off / LP_PAGE, run / LP_PAGE, skip);
         if (rc) return rc;
-        if (off < p->io.size) atomic_fetch_add(&p->bytes_read, (run < p->io.size ? run : p->io.size) - off);
-        if ((rc = install(p, off, run - off, p->fill_buf)) != 0) return rc;
         off = run;
     }
     return 0;
@@ -157,10 +187,10 @@ static void evict_chunk(lp_pager_t *p, size_t c) {
     uint64_t lo = (uint64_t)c * p->cfg.io_chunk, hi = lo + p->cfg.io_chunk;
     if (hi > p->len) hi = p->len;
     size_t freed = 0;
-    for (uint64_t off = lo; off < hi;) {   /* skip gone and pinned (#20) pages */
-        if (pg_get(p, off / LP_PAGE) & (LP_PG_GONE | LP_PG_PINNED)) { off += LP_PAGE; continue; }
+    for (uint64_t off = lo; off < hi;) {   /* skip gone, pinned (#20) and in-flight (#19) pages */
+        if (pg_get(p, off / LP_PAGE) & (LP_PG_GONE | LP_PG_PINNED | LP_PG_INFLIGHT)) { off += LP_PAGE; continue; }
         uint64_t run = off;
-        while (run < hi && !(pg_get(p, run / LP_PAGE) & (LP_PG_GONE | LP_PG_PINNED))) run += LP_PAGE;
+        while (run < hi && !(pg_get(p, run / LP_PAGE) & (LP_PG_GONE | LP_PG_PINNED | LP_PG_INFLIGHT))) run += LP_PAGE;
         syscall(SYS_madvise, p->base + off, run - off, MADV_DONTNEED);   /* ENOMEM if unmapped meanwhile: fine */
         for (uint64_t o = off; o < run; o += LP_PAGE)
             freed += (__atomic_fetch_and(&p->page_state[o / LP_PAGE], (uint8_t)~LP_PG_PRESENT, __ATOMIC_ACQ_REL) &
@@ -211,6 +241,7 @@ static void on_tripwire(lp_pager_t *p, uint64_t off) {
     }
     p->last_unit = u;
     atomic_store(&p->cur_unit, u);
+    lp_prefetch_plan(p, u);   /* queue the units ahead (#19) */
     atomic_fetch_add(&p->layer_entries, 1);
     if (u == 0) atomic_fetch_add(&p->passes, 1);
     size_t i = atomic_load(&p->log_len);
@@ -249,6 +280,14 @@ static void handle_fault(lp_pager_t *p, uintptr_t addr) {
                 start = off;
                 end = off + LP_PAGE;
             }
+        }
+        /* A prefetch is reading this page right now but the model got here
+         * first: fill just this page. Whichever UFFDIO_COPY lands second gets
+         * EEXIST and skips it, so nobody waits on anybody (#19). */
+        if (pg_get(p, off / LP_PAGE) & LP_PG_INFLIGHT) {
+            atomic_fetch_add(&p->late_faults, 1);
+            start = off;
+            end = off + LP_PAGE;
         }
         if (p->budget_pages) {
             size_t need = 0;   /* pages this fill may add */

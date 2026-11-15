@@ -18,6 +18,8 @@
  *                Unset or 0 = no limit.
  *   LP_IO_CHUNK  bytes per fill (default 4M; a multiple of 4K)
  *   LP_TRIPWIRES 0 = don't track which layer the model is in (#18; on by default)
+ *   LP_IO_THREADS prefetch worker threads (#19; default 2, 0 = no prefetch)
+ *   LP_PREFETCH_DEPTH streamed layers to prefetch ahead (default 2, budget allowing)
  *   LP_TRACE     file to write the layer-entry log to at the end, as CSV
  *                (t_ms,unit; unit n_layers = the output tensors)
  *
@@ -94,6 +96,12 @@ __attribute__((constructor)) static void shim_init(void) {
 
     const char *b = getenv("LP_BUDGET"), *c = getenv("LP_IO_CHUNK"), *tw = getenv("LP_TRIPWIRES");
     if (tw && strcmp(tw, "0") == 0) cfg.no_tripwires = 1;
+    const char *th = getenv("LP_IO_THREADS"), *pd = getenv("LP_PREFETCH_DEPTH");
+    if (th && *th) {
+        cfg.io_threads = atoi(th);
+        if (cfg.io_threads <= 0) cfg.no_prefetch = 1;
+    }
+    if (pd && *pd) cfg.prefetch_depth = atoi(pd);
     trace_path = getenv("LP_TRACE");
     if (b && *b) cfg.budget = parse_size(b, model_size);
     if (c && *c) cfg.io_chunk = parse_size(c, model_size);
@@ -122,11 +130,11 @@ static void print_stats(void) {
     lp_stats_t s;
     lp_get_stats(pager, &s);
     fprintf(stderr,
-            "layerpager: faults=%llu read=%.1f MiB stall=%.1f ms evictions=%llu peak_resident=%.1f MiB "
-            "passes=%llu layer_entries=%llu\n",
-            (unsigned long long)s.faults, s.bytes_read / 1048576.0, s.stall_ns / 1e6,
-            (unsigned long long)s.evictions, s.peak_resident / 1048576.0, (unsigned long long)s.passes,
-            (unsigned long long)s.layer_entries);
+            "layerpager: faults=%llu read=%.1f MiB (prefetch %.1f MiB) late=%llu stall=%.1f ms evictions=%llu "
+            "peak_resident=%.1f MiB passes=%llu layer_entries=%llu\n",
+            (unsigned long long)s.faults, s.bytes_read / 1048576.0, s.prefetch_bytes / 1048576.0,
+            (unsigned long long)s.late_faults, s.stall_ns / 1e6, (unsigned long long)s.evictions,
+            s.peak_resident / 1048576.0, (unsigned long long)s.passes, (unsigned long long)s.layer_entries);
     write_trace();
 }
 
