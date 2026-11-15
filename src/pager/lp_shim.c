@@ -17,6 +17,9 @@
  *   LP_BUDGET    most bytes resident at once: 900M, 1.5G, 50% (of the file), ...
  *                Unset or 0 = no limit.
  *   LP_IO_CHUNK  bytes per fill (default 4M; a multiple of 4K)
+ *   LP_TRIPWIRES 0 = don't track which layer the model is in (#18; on by default)
+ *   LP_TRACE     file to write the layer-entry log to at the end, as CSV
+ *                (t_ms,unit; unit n_layers = the output tensors)
  *
  * Usage:
  *   LD_PRELOAD=$PWD/build/liblayerpager.so LP_MODEL=models/<model>.gguf LP_BUDGET=900M \
@@ -48,6 +51,7 @@ static dev_t model_dev;
 static ino_t model_ino;
 static off_t model_size;
 static lp_config_t cfg;
+static const char *trace_path;
 
 static lp_pager_t *pager;   /* the one region we serve */
 static char *rbase;
@@ -88,20 +92,42 @@ __attribute__((constructor)) static void shim_init(void) {
     model_ino = st.st_ino;
     model_size = st.st_size;
 
-    const char *b = getenv("LP_BUDGET"), *c = getenv("LP_IO_CHUNK");
+    const char *b = getenv("LP_BUDGET"), *c = getenv("LP_IO_CHUNK"), *tw = getenv("LP_TRIPWIRES");
+    if (tw && strcmp(tw, "0") == 0) cfg.no_tripwires = 1;
+    trace_path = getenv("LP_TRACE");
     if (b && *b) cfg.budget = parse_size(b, model_size);
     if (c && *c) cfg.io_chunk = parse_size(c, model_size);
     if ((b && *b && !cfg.budget && strcmp(b, "0") != 0) || (c && *c && !cfg.io_chunk))
         fprintf(stderr, "layerpager: couldn't parse LP_BUDGET=%s / LP_IO_CHUNK=%s\n", b ? b : "", c ? c : "");
 }
 
+static void write_trace(void) {
+    if (!trace_path || !*trace_path) return;
+    FILE *f = fopen(trace_path, "w");
+    lp_layer_event_t *ev = malloc(LP_LOG_MAX * sizeof *ev);
+    if (!f || !ev) {
+        fprintf(stderr, "layerpager: can't write LP_TRACE=%s: %s\n", trace_path, strerror(errno));
+        if (f) fclose(f);
+        free(ev);
+        return;
+    }
+    size_t n = lp_layer_log(pager, ev, LP_LOG_MAX);
+    fprintf(f, "t_ms,unit\n");
+    for (size_t i = 0; i < n; i++) fprintf(f, "%.3f,%d\n", (double)(ev[i].t_ns - ev[0].t_ns) / 1e6, ev[i].unit);
+    fclose(f);
+    free(ev);
+}
+
 static void print_stats(void) {
     lp_stats_t s;
     lp_get_stats(pager, &s);
     fprintf(stderr,
-            "layerpager: faults=%llu read=%.1f MiB stall=%.1f ms evictions=%llu peak_resident=%.1f MiB\n",
+            "layerpager: faults=%llu read=%.1f MiB stall=%.1f ms evictions=%llu peak_resident=%.1f MiB "
+            "passes=%llu layer_entries=%llu\n",
             (unsigned long long)s.faults, s.bytes_read / 1048576.0, s.stall_ns / 1e6,
-            (unsigned long long)s.evictions, s.peak_resident / 1048576.0);
+            (unsigned long long)s.evictions, s.peak_resident / 1048576.0, (unsigned long long)s.passes,
+            (unsigned long long)s.layer_entries);
+    write_trace();
 }
 
 __attribute__((destructor)) static void shim_fini(void) {
