@@ -30,13 +30,26 @@ typedef struct {
 
 typedef struct lp_pager lp_pager_t;
 
-/* Open the model file, build the region, register it with userfaultfd,
- * and start the fault handler + prefetch threads. Returns the base address
- * that should replace llama.cpp's mmap of the weight file. */
+/* Open the model file (O_DIRECT), build a read-only anonymous region the size
+ * of the file in which region offset == file offset, and register all of it
+ * with userfaultfd for MISSING faults (#14). The fault handler (#15) and
+ * prefetch threads (#19) start here too once they exist.
+ * *base_out gets the region, which replaces llama.cpp's mmap of the file, and
+ * *len_out gets the file size. ranges/cfg are copied (cfg may be NULL).
+ * Every page of the file is served from the file, header included, so it
+ * doesn't matter which bytes llama.cpp reads through the region.
+ * Returns NULL with errno set on failure. */
 lp_pager_t *lp_open(const char *gguf_path, const lp_range_t *ranges, size_t n_ranges,
                     const lp_config_t *cfg, void **base_out, size_t *len_out);
 
-/* Stop threads, unregister, unmap. */
+/* The shim calls this for llama.cpp's munmap of [addr, addr + len): the part
+ * that overlaps the region is marked gone and unmapped (len is rounded up to
+ * whole pages, as munmap does). The part outside the region is not touched.
+ * Returns 0, or -errno from munmap. */
+int lp_unmap(lp_pager_t *p, void *addr, size_t len);
+
+/* Stop threads, then unmap whatever part of the region is still mapped (never
+ * an address lp_unmap already gave back) and close the files. NULL is a no-op. */
 void lp_close(lp_pager_t *p);
 
 /* Counters for the benchmark harness. */
