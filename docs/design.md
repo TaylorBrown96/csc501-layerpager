@@ -149,13 +149,51 @@ noise, an explicit hook in llama.cpp's layer loop (`cb_eval` or a patch) isn't
 needed.
 
 ## Prefetch and eviction
-- Entering layer i: queue layer i+1 (and i+2 if budget allows)
-- Evict layer i-1 with MADV_DONTNEED
-- Non-layer tensors (#5): pin `output.weight` and `output_norm`, because every
-  token reads them in full. Demand-page `token_embd` and never prefetch it,
-  because a token reads only one row. Whether some whole layers stay pinned
-  too is decided in #20.
-- Wrap around at the last layer back to layer 0 for the next token
+- Prefetch (#19): entering layer i queues the next streamed layers (see below).
+- Wrap around at the last layer back to layer 0 for the next token.
+
+### Eviction and the resident set (#20, `src/pager/lp_policy.c`)
+With a budget (`LP_BUDGET`), the pager splits the units into **pinned** and
+**streamed**:
+- **Pinned: the output unit, plus as many layers as fit.** The output unit
+  (`output.weight` + `output_norm`, 243 MiB) is read in full every token (#5).
+  The budget keeps a reserve of two streamed layers (2 x 47 MiB), one chunk,
+  and 16 MiB for `token_embd` rows. Pinned pages are never evicted.
+- **Pinned layers are spread evenly.** Bytes read per token = all layers -
+  pinned layers, whichever layers are pinned. Spreading them leaves pinned
+  layers between the streamed ones, so prefetch (#19) can load the next
+  streamed layer while those are computed.
+- **Streamed layers are evicted when the model enters the next unit.** Their
+  pages go with `MADV_DONTNEED` the moment the next unit's tripwire fires (#18).
+  Nothing reads them again until the next token.
+- **Fills stay inside the faulting unit.** A fault fills only that unit's pages
+  in its chunk (plus pinned pages). A fault on a page holding bytes of two
+  units (a layer edge) or on `token_embd` fills just that page. (Without this,
+  a fault on a layer's first page filled part of the file-neighbour layer
+  while the model was elsewhere. `build/lp_evict_test` caught it.)
+- **FIFO is the safety net** if the resident count would still go over the
+  budget. It never evicts pinned pages.
+
+Plans for our model: 400M gives output + 0 layers, 850M gives output + 10
+layers (every 3rd or 4th), and 1350M gives output + 21 layers. In
+`build/lp_evict_test`, passes after the first read exactly the streamed
+layers' pages (1591.4 / 1138.1 / 671.4 MiB), the pager never went over the
+budget, and no streamed page stayed resident.
+
+Measured on llama.cpp (`scripts/bench/check_identical.sh`, demand paging only,
+before prefetch):
+
+| cap | `LP_BUDGET` | tok/s | mmap (#4) | read for 32 tokens | cgroup peak |
+|---|---|---|---|---|---|
+| 25% (501 MiB) | 400M | 0.71 | 0.59 | 52.8 GiB | 394 MiB |
+| 50% (1003 MiB) | 850M | 0.83-0.96 (2 runs) | 0.60 | 38.3 GiB | 847-871 MiB |
+| 75% (1505 MiB) | 1350M | 1.29 | 0.58 | 23.3 GiB | 1314 MiB |
+
+Every run had output identical to plain mmap, `oom_kill` 0 and `within_limit`
+yes. At 50% that's already 1.4-1.6x mmap without prefetch (FIFO in #17 got
+0.57). The limit is now the single fill thread (about 1.6 GB/s, #15). The
+reserve for a second streamed layer is room that prefetch (#19) will use: at
+25% the pager peaked at 291 MiB of its 400 MiB.
 
 ## Hooking into llama.cpp (#13)
 **Decision: an `LD_PRELOAD` shim (`build/liblayerpager.so`), with no changes
