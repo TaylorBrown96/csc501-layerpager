@@ -7,6 +7,8 @@ Owner: Ayden (with Taylor on experiment runs)
 | `drop_caches.sh`   | cold-cache reset before every run |
 | `run_limited.sh`   | runs a command under a cgroup v2 memory cap and reports what the cgroup saw |
 | `verify_limit.sh`  | checks that the cap is really enforced (run once per VM) |
+| `io_bandwidth.sh`  | measures how fast the model file can be read (fio, O_DIRECT and buffered): the I/O half of the best-case bound (#12) |
+| `compute_time.sh`  | measures generation ms/token with no cap and a warm cache: the compute half of the best-case bound (#12) |
 | `run_matrix.sh`    | planned (#11): configs x limits x 10 runs, writes `results/raw/` |
 
 Configs: `mmap`, `madvise` (MADV_SEQUENTIAL + MADV_WILLNEED), `layerpager`.
@@ -65,3 +67,35 @@ Run once on each new VM (takes about 10 s):
 
 Every test also checks that `memory.peak` stayed at or under the cap.
 It should end with `ALL PASS: memory cap is enforced`.
+
+## io_bandwidth.sh
+
+Run it on an idle VM (not while llama.cpp is building or a benchmark is running):
+
+```bash
+scripts/bench/io_bandwidth.sh          # 3 runs per setting, about 1 minute
+scripts/bench/io_bandwidth.sh -r 5     # more runs
+```
+
+It reads the model file with fio in two ways:
+- **O_DIRECT, `pread`:** chunk sizes 256K, 1M and 4M with 1, 2 and 4 threads.
+  This is how LayerPager's loader threads read, so it is the speed the pager
+  can reach. With N threads, each thread reads its own 1/N of the file.
+- **Buffered, 1M, 1 thread, after `drop_caches.sh`:** roughly what kernel
+  readahead gives the mmap baselines.
+
+It prints the median bandwidth of each setting (in MB/s, 10^6 bytes per
+second) and the individual runs. The file is opened read-only.
+
+## compute_time.sh
+
+```bash
+scripts/bench/compute_time.sh          # warm-up + 5 runs, about 1 minute
+scripts/bench/compute_time.sh -r 10
+```
+
+Runs the baseline 1 `llama-completion` command with no cap: once to warm the
+page cache, then the given number of times. It prints each run's generation
+ms/token and the median. With the whole model cached there is no paging, so
+no config can generate tokens faster than this. Results are in
+`docs/experiment-plan.md` under "Best-case bound".
