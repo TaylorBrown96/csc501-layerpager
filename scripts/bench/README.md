@@ -13,10 +13,62 @@ Owner: Ayden (with Taylor on experiment runs)
 | `build/baseline_mmap` | baseline 1 (#7): one cold-cache plain-mmap llama.cpp run under a cap. Source in `src/tools/baseline_mmap.c`, built by `make` |
 | `build/libmadvise_shim.so` | baseline 2 (#8): `LD_PRELOAD` shim adding `MADV_SEQUENTIAL` + `MADV_WILLNEED` to the plain mmap. Source in `src/tools/madvise_shim.c`, built by `make` |
 | `build/libtoken_timer.so` | per-token latency (#9): `LD_PRELOAD` shim that times every forward pass and writes a CSV; `scripts/analysis/token_stats.py` turns it into mean / p99 / tokens/sec. Source in `src/tools/token_timer.c` |
-| `run_matrix.sh`    | planned (#11): configs x limits x 10 runs, writes `results/raw/` |
+| `run_matrix.sh`    | the experiment matrix (#11): configs x limits x N cold-cache runs, one folder per run under `results/raw/`, resumable |
 
 Configs: `mmap`, `madvise` (MADV_SEQUENTIAL + MADV_WILLNEED), `layerpager`.
 Limits: 25%, 50%, 75% of the model file size.
+
+## run_matrix.sh
+
+```bash
+make                                         # the shims and the timer
+scripts/bench/run_matrix.sh -d               # dry run: print the order and every command
+scripts/bench/run_matrix.sh                  # 3 configs x 25/50/75% x 10 runs (about 2 h)
+scripts/bench/run_matrix.sh -n 3 -c "mmap layerpager" -l 50   # a subset
+scripts/analysis/collect_runs.py > results/runs.csv           # one row per finished run
+```
+
+Options: `-n RUNS` (default 10), `-c CONFIGS` (`mmap madvise layerpager`),
+`-l LIMITS` (percents, default `25 50 75`), `-o DIR` (default `results/raw`),
+`-S SEED` (run order, default 501), `-d` (dry run).
+
+Every run drops the page cache, then runs the baseline 1 `llama-completion`
+command under `run_limited.sh <limit>%` with `build/libtoken_timer.so`
+preloaded. The configs differ only in what else is preloaded:
+
+| Config | Preloaded | Settings |
+|---|---|---|
+| `mmap` | timer only | none |
+| `madvise` | `libmadvise_shim.so` | `MA_MODEL`, shim defaults (#8) |
+| `layerpager` | `liblayerpager.so` | tuned per cap (#21): `LP_BUDGET` = cap - 125 MiB rounded down to 25 MiB (375M / 875M / 1375M), `LP_PREFETCH_DEPTH` 1, or 2 at 75%, `LP_IO_THREADS=3 LP_IO_CHUNK=4M` |
+
+Each run gets `DIR/<config>/<limit>/<run>/`, e.g. `results/raw/madvise/50/03/`:
+
+| File | What |
+|---|---|
+| `cmd.txt` | the exact command, shell-quoted |
+| `out.txt` | the generated text |
+| `log.txt` | stderr: llama.cpp, the shims' stats lines, `time -v`, the `run_limited` summary |
+| `tokens.csv` | one row per forward pass (#9) |
+| `metrics.txt` | `key: value`: `config`, `limit_pct`, `run`, `started`, the `run_limited` summary (#10), `identical`, the token stats (`mean_ms`, `p99_ms`, `tok_s`, ...) and, for `layerpager`, `lp_faults` / `lp_read_mib` from the pager's stats |
+| `done` | written last; a folder without it is an unfinished run |
+
+- **Order.** Round 1 runs every cell once, then round 2, and so on. The cells
+  are shuffled within each round, differently each round but the same way
+  for a given seed. Slow drift on the VM (other tenants, a warming disk) is
+  spread over every config instead of hitting whichever one ran last.
+- **Resume.** Run the same command again. Finished runs are skipped, and an
+  unfinished run's folder is deleted and run again. Ctrl-C is safe:
+  `run_limited.sh` removes its cgroup.
+- **Validity.** `DIR/reference.out` is made once, from plain mmap with no
+  cap, and every run's output is compared to it. A run counts (`valid` in
+  `collect_runs.py`) when it exited 0, had no OOM kill and its output is
+  identical. Invalid runs are flagged on the progress line (`EXIT=`, `OOM`,
+  `OUTPUT-DIFFERS`).
+- **Progress.** One line per run: tok/s, p99, cgroup peak, MiB read and an ETA.
+
+`scripts/analysis/collect_runs.py [DIR]` writes one CSV row per finished run,
+with every `metrics.txt` key as a column plus `valid`.
 
 ## check_identical.sh
 

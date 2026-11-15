@@ -22,6 +22,11 @@ preloaded with every config. It writes one CSV row per forward pass, and
 generated tokens / time in their forward passes. p99 is taken over all the
 tokens of a cell's runs, since one run has only 31.
 
+The matrix is run with `scripts/bench/run_matrix.sh` (#11): every config
+under every cap, cold cache each run, interleaved in a seeded random order
+per round, one folder per run under `results/raw/`. Then
+`scripts/analysis/collect_runs.py` writes one CSV row per run.
+
 Report: median and spread (IQR or min/max) per cell.
 
 Best-case bound per pass: max(compute time, I/O time), where
