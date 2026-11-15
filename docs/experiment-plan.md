@@ -9,6 +9,13 @@
 Metrics per run: mean and p99 per-token latency, tokens/sec, major faults,
 bytes read from storage, peak memory (cgroup memory.peak).
 
+Per-token latency and tokens/sec come from `build/libtoken_timer.so` (#9),
+preloaded with every config. It writes one CSV row per forward pass, and
+`scripts/analysis/token_stats.py` computes mean, p99 and tokens/sec per run
+(`scripts/bench/README.md`). tokens/sec is llama.cpp's own definition:
+generated tokens / time in their forward passes. p99 is taken over all the
+tokens of a cell's runs, since one run has only 31.
+
 Report: median and spread (IQR or min/max) per cell.
 
 Best-case bound per pass: max(compute time, I/O time), where
@@ -70,6 +77,10 @@ scripts/bench/run_limited.sh <pct>% third_party/llama.cpp/build/bin/llama-comple
   -m models/qwen2.5-3b-instruct-q4_k_m.gguf -p 'The operating system kernel is responsible for' \
   -n 32 --ignore-eos -t 4 -s 42 -c 512 -no-cnv --no-repack --load-mode mmap
 ```
+
+`baseline_mmap` also preloads `build/libtoken_timer.so` (#9), which writes
+the per-token CSV next to the log. It only times the passes: with no cap it
+measured 8.52 tok/s, vs 8.51 without it.
 
 This llama.cpp version has no `--no-mmap` / `--mlock`; loading is set by
 `--load-mode` (default `auto` = mmap). We pass `--load-mode mmap` explicitly.
