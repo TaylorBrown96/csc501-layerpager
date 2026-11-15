@@ -46,6 +46,11 @@ all: $(BUILD)/liblayerpager.so
 $(BUILD)/liblayerpager.so: src/pager/lp_shim.c $(PAGER_SRC) $(PAGER_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -shared -fPIC -Isrc/pager -o $@ src/pager/lp_shim.c $(PAGER_SRC) -ldl $(LDFLAGS)
 
+# Baseline 2: plain mmap plus MADV_SEQUENTIAL + MADV_WILLNEED, LD_PRELOAD shim (#8)
+all: $(BUILD)/libmadvise_shim.so
+$(BUILD)/libmadvise_shim.so: src/tools/madvise_shim.c src/pager/lp_gguf.c src/pager/lp_gguf.h | $(BUILD)
+	$(CC) $(CFLAGS) -shared -fPIC -Isrc/pager -o $@ src/tools/madvise_shim.c src/pager/lp_gguf.c -ldl $(LDFLAGS)
+
 $(BUILD)/uffd_check: src/tools/uffd_check.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
