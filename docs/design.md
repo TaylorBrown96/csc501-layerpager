@@ -5,10 +5,11 @@ Living document. Update as decisions are made; link the issue that made each one
 ## Open decisions
 - [x] How the pager hooks into llama.cpp: **LD_PRELOAD shim** on `mmap` of the
       .gguf, no llama.cpp changes (#13, see "Hooking into llama.cpp" below)
-- [ ] How the pager learns "model is now at layer i": first fault in layer i's
-      byte range, or an explicit hook in the llama.cpp layer loop
-- [ ] O_DIRECT alignment: read buffer and offsets must be aligned to the
-      logical block size; layer edges never are (see Layer map below)
+- [x] How the pager learns "model is now at layer i": a **tripwire page** in
+      each layer's first weight, no llama.cpp hook (#18, see "Layer tracking"
+      below)
+- [x] O_DIRECT alignment: reads are rounded out to whole 4 KiB pages; the
+      pager always reads whole pages, which is the fast path (#16, `lp_io.c`)
 - [ ] Prefetch depth (1 vs 2) as a function of the memory limit
 
 ## Layer map (#5)
@@ -104,6 +105,48 @@ before prefetch):
 - **The page cache stays flat:** after the run, the only cached parts of the
   model are its first 6.1 MB (llama.cpp's own buffered read of the 5.96 MB
   header) and its last page. None of the weights the pager read are cached.
+
+## Layer tracking (#18)
+**A tripwire page per unit.** The units are layers 0-35, then the output
+tensors as unit 36 (`output_norm`, then `output`). Each unit's tripwire is the
+one page that lies wholly inside its first weight: `blk.N.attn_norm.weight`
+(8 KiB) or `output_norm.weight`. That weight's first and last pages are shared
+with neighbours in the file (no edge is page-aligned, #5), but the page wholly
+inside it is read by nothing except the first op of its unit. So a fault on
+it means "the model just started unit N".
+- **Armed tripwires stay missing.** A fill never installs an armed tripwire
+  except on its own fault, so reading the tensor next to it in the file
+  doesn't trip it.
+- **Re-arming.** When unit N starts, the tripwire of the unit before it (the
+  one last entered) is re-armed: marked again and dropped with
+  `MADV_DONTNEED`. That unit has finished reading its first weight, and the
+  next token will fault on it again. After unit 36 comes unit 0 of the next
+  pass.
+- **Any fault on a tripwire page counts as an entry,** even if eviction rather
+  than re-arming made the page missing. Duplicate fault messages from several
+  threads, and a refault inside the same unit, count once.
+- **Where it lives.** The pager reads the tensor table straight from the GGUF
+  header (`lp_gguf.c`, which matches `gguf_layers.py` on all 435 tensors), so
+  there's no extra file to pass in. `lp_current_layer()` and `lp_layer_log()`
+  expose the result, and the shim writes the log with `LP_TRACE=<file>`.
+  `LP_TRIPWIRES=0` turns it off.
+
+**Measured on llama.cpp** (baseline 1 command, `LP_TRACE`):
+- **Exact:** 33 passes (1 warmup, 1 prompt batch, 31 generated tokens, matching
+  llama.cpp's own counts), logged as exactly 33 x (0..36) in order: 1221
+  entries, with no misses or extras. The same holds at a 50% cap, with 14,981
+  chunk evictions going on.
+- **Agrees with llama.cpp's timing:** pass length from the tripwires is
+  134.1 ms, against llama.cpp's own 134.3 ms per token.
+- **Per-layer time:** 3.27 ms median, very even (3.13-3.47 ms). That's the
+  window prefetch has per layer (#19).
+- **Cost:** below the VM's run-to-run noise. Over 6 alternating runs each, the
+  median was 135.4 ms/token with tripwires on and 137.4 off. The expected
+  cost is 37 faults of ~25 us per token, about 0.7%.
+
+Since the tripwires fire at the first op of each layer, in order, with no
+noise, an explicit hook in llama.cpp's layer loop (`cb_eval` or a patch) isn't
+needed.
 
 ## Prefetch and eviction
 - Entering layer i: queue layer i+1 (and i+2 if budget allows)

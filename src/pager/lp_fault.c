@@ -106,14 +106,16 @@ static int install(lp_pager_t *p, uint64_t off, uint64_t len, const char *src) {
 int lp_fill(lp_pager_t *p, uint64_t off, uint64_t end, uint64_t must) {
     while (off < end) {
         uint8_t st = pg_get(p, off / LP_PAGE);
-        if ((st & LP_PG_GONE) || ((st & LP_PG_PRESENT) && off != must)) {
+        /* Skip pages that are gone, already there, or armed tripwires (#18),
+         * except the faulting page itself. */
+        if ((st & LP_PG_GONE) || ((st & (LP_PG_PRESENT | LP_PG_ARMED)) && off != must)) {
             off += LP_PAGE;
             continue;
         }
         uint64_t run = off + LP_PAGE;   /* extend over pages that also need filling */
         while (run < end) {
             uint8_t s = pg_get(p, run / LP_PAGE);
-            if ((s & LP_PG_GONE) || ((s & LP_PG_PRESENT) && run != must)) break;
+            if ((s & LP_PG_GONE) || ((s & (LP_PG_PRESENT | LP_PG_ARMED)) && run != must)) break;
             run += LP_PAGE;
         }
         int rc = lp_io_read(&p->io, off, run - off, p->fill_buf, NULL, 0);
@@ -174,6 +176,42 @@ void lp_make_room(lp_pager_t *p, size_t need, size_t keep) {
     }
 }
 
+/* ---- Layer tracking (#18): tripwire pages. ---- */
+
+/* Arm unit u's tripwire: mark it so fills skip it, and drop it if it's there,
+ * so the next time the model starts unit u it faults. */
+static void arm_tripwire(lp_pager_t *p, int u) {
+    uint64_t off = p->trip_off[u];
+    if (off == UINT64_MAX) return;
+    uint8_t *s = &p->page_state[off / LP_PAGE];
+    if (__atomic_fetch_or(s, LP_PG_ARMED, __ATOMIC_ACQ_REL) & LP_PG_GONE) return;
+    syscall(SYS_madvise, p->base + off, LP_PAGE, MADV_DONTNEED);   /* raw: the shim swallows libc madvise */
+    if (__atomic_fetch_and(s, (uint8_t)~LP_PG_PRESENT, __ATOMIC_ACQ_REL) & LP_PG_PRESENT)
+        atomic_fetch_sub(&p->resident_pages, 1);
+}
+
+/* A (non-duplicate) fault on a tripwire page: the model just started that
+ * unit. Record it and re-arm the unit before it, which the model has finished
+ * with: its first weight is only read at its start. */
+static void on_tripwire(lp_pager_t *p, uint64_t off) {
+    int u = -1;
+    for (int i = 0; i < p->n_units; i++)
+        if (p->trip_off[i] == off) { u = i; break; }
+    if (u < 0) return;
+    __atomic_fetch_and(&p->page_state[off / LP_PAGE], (uint8_t)~LP_PG_ARMED, __ATOMIC_ACQ_REL);   /* filled now */
+    if (u == p->last_unit) return;   /* refault inside the same unit (e.g. evicted meanwhile): not an entry */
+    if (p->last_unit >= 0) arm_tripwire(p, p->last_unit);
+    p->last_unit = u;
+    atomic_store(&p->cur_unit, u);
+    atomic_fetch_add(&p->layer_entries, 1);
+    if (u == 0) atomic_fetch_add(&p->passes, 1);
+    size_t i = atomic_load(&p->log_len);
+    if (i < LP_LOG_MAX) {
+        p->log[i] = (lp_layer_event_t){ .t_ns = now_ns(), .unit = u };
+        atomic_store(&p->log_len, i + 1);
+    }
+}
+
 static void handle_fault(lp_pager_t *p, uintptr_t addr) {
     uint64_t t0 = now_ns();
     uint64_t off = (addr - (uintptr_t)p->base) & ~(uint64_t)(LP_PAGE - 1);
@@ -187,6 +225,7 @@ static void handle_fault(lp_pager_t *p, uintptr_t addr) {
     if ((pg_get(p, off / LP_PAGE) & LP_PG_PRESENT) && resident(p, off)) {
         wake_page(p, off);
     } else {
+        if (pg_get(p, off / LP_PAGE) & LP_PG_TRIP) on_tripwire(p, off);
         uint64_t chunk = p->cfg.io_chunk;
         uint64_t start = off / chunk * chunk, end = start + chunk;
         if (end > p->len) end = p->len;
@@ -194,7 +233,7 @@ static void handle_fault(lp_pager_t *p, uintptr_t addr) {
         if (p->budget_pages) {
             size_t need = 0;   /* pages this fill may add */
             for (uint64_t o = start; o < end; o += LP_PAGE)
-                need += !(pg_get(p, o / LP_PAGE) & (LP_PG_PRESENT | LP_PG_GONE)) || o == off;
+                need += !(pg_get(p, o / LP_PAGE) & (LP_PG_PRESENT | LP_PG_GONE | LP_PG_ARMED)) || o == off;
             lp_make_room(p, need, c);
         }
         int rc = lp_fill(p, start, end, off);

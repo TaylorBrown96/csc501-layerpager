@@ -24,6 +24,7 @@ typedef struct {
     int    io_threads;       /* background loader threads */
     size_t budget;           /* most bytes of the region resident at once; 0 = no limit.
                                 Over budget, the pager evicts before it fills. */
+    int    no_tripwires;     /* 1 = don't track which layer the model is in (#18) */
 } lp_config_t;
 
 /* Default io_chunk (#16), from the fio numbers in docs/experiment-plan.md (#12):
@@ -62,7 +63,26 @@ typedef struct {
     uint64_t evictions;       /* chunks evicted to stay under cfg.budget */
     uint64_t stall_ns;        /* time the model thread waited on a fault */
     uint64_t peak_resident;   /* most bytes of the region resident at once */
+    uint64_t layer_entries;   /* layer entries seen by the tripwires (#18) */
+    uint64_t passes;          /* entries into layer 0: one per forward pass */
 } lp_stats_t;
 void lp_get_stats(const lp_pager_t *p, lp_stats_t *out);
+
+/* Which layer the model is in (#18). Units are the transformer layers
+ * 0 .. n-1, then n for the output tensors (output_norm, output), where
+ * n = lp_n_layers(). A tripwire page inside each unit's first weight
+ * (blk.N.attn_norm.weight, output_norm.weight) faults when the model starts
+ * the unit, and is re-armed when the next unit starts. */
+int lp_n_layers(const lp_pager_t *p);
+int lp_current_layer(const lp_pager_t *p);   /* -1 before the first entry */
+
+typedef struct {
+    uint64_t t_ns;   /* CLOCK_MONOTONIC */
+    int unit;        /* layer, or lp_n_layers() for the output tensors */
+} lp_layer_event_t;
+
+/* Copy up to `max` of the first layer entries (in order) into `out`, and
+ * return how many were copied. The pager keeps the first 65536 entries. */
+size_t lp_layer_log(const lp_pager_t *p, lp_layer_event_t *out, size_t max);
 
 #endif

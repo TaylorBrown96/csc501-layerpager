@@ -6,6 +6,7 @@
 #define LP_INTERNAL_H
 
 #include "layerpager.h"
+#include "lp_gguf.h"
 #include "lp_io.h"
 
 #include <pthread.h>
@@ -17,7 +18,11 @@
 /* Per-page flags in lp_pager.page_state. Set and read with __atomic builtins:
  * the fault handler and lp_unmap (from llama.cpp's thread) both write them. */
 #define LP_PG_PRESENT 0x01   /* we filled this page (a hint: a fault on it always refills it) */
+#define LP_PG_TRIP 0x02      /* a tripwire page (#18): a fault on it means "the model entered that unit" */
+#define LP_PG_ARMED 0x04     /* armed tripwire: never fill it except on its own fault */
 #define LP_PG_GONE 0x80      /* llama.cpp unmapped this page (lp_unmap): never touch it again */
+
+#define LP_LOG_MAX 65536     /* layer entries kept in the log */
 
 struct lp_pager {
     lp_io_t io;              /* O_DIRECT reader for the model file */
@@ -45,6 +50,19 @@ struct lp_pager {
     uint32_t *fifo;                    /* chunk indices in fill order (ring buffer) */
     uint8_t *in_fifo;                  /* per chunk: queued in fifo */
     size_t n_chunks, fifo_head, fifo_len;
+
+    /* Layer tracking (#18). Units 0..n_layers-1 are the layers, n_layers is
+     * the output tensors. trip_off[u] is the page-aligned offset of unit u's
+     * tripwire page, or UINT64_MAX if it has none. */
+    lp_tensor_t *tensors;              /* the model's tensor table */
+    size_t n_tensors;
+    int n_layers, n_units;
+    uint64_t *trip_off;
+    atomic_int cur_unit;               /* -1 before the first entry */
+    int last_unit;                     /* handler only: unit whose tripwire to re-arm next */
+    lp_layer_event_t *log;             /* first LP_LOG_MAX entries */
+    atomic_size_t log_len;
+    atomic_uint_fast64_t layer_entries, passes;
 
     /* Counters for lp_get_stats */
     atomic_uint_fast64_t faults;         /* fault messages handled */
