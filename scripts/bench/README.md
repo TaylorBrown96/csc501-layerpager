@@ -89,7 +89,8 @@ How it works:
   (D-Bus timeouts), which would block every run.
 - The cgroup is removed at the end, and on Ctrl-C.
 
-After the `time -v` output it prints a summary on stderr:
+`time -v` writes to its own file (`-o`), which is then printed to stderr, so
+its lines stay where they were in the log. After it comes a summary on stderr:
 
 | Key | Meaning |
 |-----|---------|
@@ -99,6 +100,29 @@ After the `time -v` output it prints a summary on stderr:
 | `max_events`   | times usage hit the cap and the kernel had to reclaim. 0 means the cap never mattered |
 | `peak_bytes`, `peak_mib` | `memory.peak`: the most memory charged to the cgroup, including page cache. Report this, not RSS |
 | `within_limit` | `yes` if `peak_bytes <= limit_bytes` |
+| `major_faults` | major page faults of the command (`time -v`). Not comparable for LayerPager: see below |
+| `minor_faults` | minor page faults (`time -v`) |
+| `read_bytes`, `read_mib` | bytes the command read from storage: `time -v`'s "File system inputs" x 512, the same counter as `/proc/<pid>/io` `read_bytes`. Includes O_DIRECT reads, so it works for every config |
+| `wall_s` | wall-clock seconds of the command, model load included |
+
+`-s FILE` also writes the summary (without the `===` line) to FILE, for
+scripts: `scripts/bench/run_limited.sh -s metrics.txt 50% <command>`.
+The last five keys are `NA` if `time` didn't get to report.
+
+How the metrics were checked (#10):
+- **Bytes read include O_DIRECT.** A 400 MiB `dd iflag=direct` under the cap
+  showed `read_bytes: 419926016` (400 MiB + 0.5 MiB for loading `dd`) with
+  `peak_mib: 5`: the reads bypassed the page cache and were still counted. A
+  LayerPager run at 50% showed `read_mib: 38331` against the pager's own
+  `read=38313.6 MiB`. The 17 MiB difference is llama.cpp reading the GGUF
+  header and loading its libraries.
+- **Major faults don't count LayerPager's faults.** Its misses are
+  userfaultfd faults, which the kernel doesn't count as major. The same 50% run
+  showed `major_faults: 83` while the pager handled 4,732 faults. For the
+  `layerpager` config, report the pager's own `faults=` from its stats line
+  next to `major_faults`. Compare configs by `read_bytes`, which counts all of
+  them the same way.
+- **Peak memory** is `memory.peak` (#6), which also counts page cache.
 
 The script exits with the command's exit code.
 

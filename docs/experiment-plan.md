@@ -9,6 +9,12 @@
 Metrics per run: mean and p99 per-token latency, tokens/sec, major faults,
 bytes read from storage, peak memory (cgroup memory.peak).
 
+Faults, bytes read and peak memory come from `run_limited.sh`'s summary
+(`major_faults`, `read_bytes`, `peak_bytes`, #10). `read_bytes` counts
+O_DIRECT reads too, so it compares all three configs. `major_faults` doesn't
+count LayerPager's userfaultfd faults, so for that config also report the
+pager's own `faults=` count (`scripts/bench/README.md`, `run_limited.sh`).
+
 Per-token latency and tokens/sec come from `build/libtoken_timer.so` (#9),
 preloaded with every config. It writes one CSV row per forward pass, and
 `scripts/analysis/token_stats.py` computes mean, p99 and tokens/sec per run
