@@ -29,6 +29,7 @@
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -42,12 +43,18 @@ static uint8_t pg_get(const lp_pager_t *p, size_t i) {
     return __atomic_load_n(&p->page_state[i], __ATOMIC_ACQUIRE);
 }
 
-static void pg_set(lp_pager_t *p, size_t i, uint8_t flags) {
-    __atomic_fetch_or(&p->page_state[i], flags, __ATOMIC_RELEASE);
+static void note_resident(lp_pager_t *p, size_t added) {
+    size_t now = atomic_fetch_add(&p->resident_pages, added) + added;
+    if (now * LP_PAGE > atomic_load(&p->peak_resident))   /* only the handler adds, so no CAS needed */
+        atomic_store(&p->peak_resident, now * LP_PAGE);
 }
 
+/* Set PRESENT on [off, off + len) and count the pages that weren't present. */
 static void mark_present(lp_pager_t *p, uint64_t off, uint64_t len) {
-    for (uint64_t o = off; o < off + len; o += LP_PAGE) pg_set(p, o / LP_PAGE, LP_PG_PRESENT);
+    size_t added = 0;
+    for (uint64_t o = off; o < off + len; o += LP_PAGE)
+        added += !(__atomic_fetch_or(&p->page_state[o / LP_PAGE], LP_PG_PRESENT, __ATOMIC_ACQ_REL) & LP_PG_PRESENT);
+    if (added) note_resident(p, added);
 }
 
 static void wake_page(lp_pager_t *p, uint64_t off) {
@@ -83,7 +90,7 @@ static int install(lp_pager_t *p, uint64_t off, uint64_t len, const char *src) {
         len -= done;
         if (err == EAGAIN) continue;            /* partial copy, or the mm was changing: retry the rest */
         if (err == EEXIST) {                    /* someone filled this page already */
-            pg_set(p, off / LP_PAGE, LP_PG_PRESENT);
+            mark_present(p, off, LP_PAGE);
             wake_page(p, off);
             off += LP_PAGE;
             src += LP_PAGE;
@@ -118,6 +125,55 @@ int lp_fill(lp_pager_t *p, uint64_t off, uint64_t end, uint64_t must) {
     return 0;
 }
 
+/* ---- Memory budget (#17): evict whole chunks, oldest fill first. ---- */
+
+static void fifo_push(lp_pager_t *p, size_t c) {
+    if (p->in_fifo[c]) return;
+    p->fifo[(p->fifo_head + p->fifo_len) % p->n_chunks] = (uint32_t)c;
+    p->fifo_len++;
+    p->in_fifo[c] = 1;
+}
+
+static size_t fifo_pop(lp_pager_t *p) {
+    size_t c = p->fifo[p->fifo_head];
+    p->fifo_head = (p->fifo_head + 1) % p->n_chunks;
+    p->fifo_len--;
+    p->in_fifo[c] = 0;
+    return c;
+}
+
+/* Drop chunk c's pages with MADV_DONTNEED (skipping pages llama.cpp gave
+ * back). A model thread that touches one again just faults and gets it
+ * refilled. madvise is a raw syscall: the shim swallows libc madvise calls on
+ * the region. */
+static void evict_chunk(lp_pager_t *p, size_t c) {
+    uint64_t lo = (uint64_t)c * p->cfg.io_chunk, hi = lo + p->cfg.io_chunk;
+    if (hi > p->len) hi = p->len;
+    size_t freed = 0;
+    for (uint64_t off = lo; off < hi;) {
+        if (pg_get(p, off / LP_PAGE) & LP_PG_GONE) { off += LP_PAGE; continue; }
+        uint64_t run = off;
+        while (run < hi && !(pg_get(p, run / LP_PAGE) & LP_PG_GONE)) run += LP_PAGE;
+        syscall(SYS_madvise, p->base + off, run - off, MADV_DONTNEED);   /* ENOMEM if unmapped meanwhile: fine */
+        for (uint64_t o = off; o < run; o += LP_PAGE)
+            freed += (__atomic_fetch_and(&p->page_state[o / LP_PAGE], (uint8_t)~LP_PG_PRESENT, __ATOMIC_ACQ_REL) &
+                      LP_PG_PRESENT) != 0;
+        off = run;
+    }
+    atomic_fetch_sub(&p->resident_pages, freed);
+    atomic_fetch_add(&p->evictions, 1);
+}
+
+void lp_make_room(lp_pager_t *p, size_t need, size_t keep) {
+    if (!p->budget_pages) return;
+    size_t tries = p->fifo_len;   /* each queued chunk is looked at once at most */
+    while (atomic_load(&p->resident_pages) + need > p->budget_pages && p->fifo_len > 0 && tries-- > 0) {
+        size_t c = fifo_pop(p);
+        if (c == keep) { fifo_push(p, c); continue; }   /* never evict the chunk we're filling */
+        evict_chunk(p, c);
+    }
+}
+
 static void handle_fault(lp_pager_t *p, uintptr_t addr) {
     uint64_t t0 = now_ns();
     uint64_t off = (addr - (uintptr_t)p->base) & ~(uint64_t)(LP_PAGE - 1);
@@ -134,12 +190,20 @@ static void handle_fault(lp_pager_t *p, uintptr_t addr) {
         uint64_t chunk = p->cfg.io_chunk;
         uint64_t start = off / chunk * chunk, end = start + chunk;
         if (end > p->len) end = p->len;
+        size_t c = (size_t)(start / chunk);
+        if (p->budget_pages) {
+            size_t need = 0;   /* pages this fill may add */
+            for (uint64_t o = start; o < end; o += LP_PAGE)
+                need += !(pg_get(p, o / LP_PAGE) & (LP_PG_PRESENT | LP_PG_GONE)) || o == off;
+            lp_make_room(p, need, c);
+        }
         int rc = lp_fill(p, start, end, off);
         if (rc) {
             fprintf(stderr, "layerpager: filling the page at offset %llu failed: %s\n",
                     (unsigned long long)off, strerror(-rc));
             abort();
         }
+        if (p->budget_pages) fifo_push(p, c);
     }
     atomic_fetch_add(&p->stall_ns, now_ns() - t0);
 }
