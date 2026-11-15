@@ -11,7 +11,10 @@
 //   3. scripts/bench/run_limited.sh <limit> llama-completion <fixed args>
 // Steps 2 and 3 write to results/raw/mmap_<limit>_<timestamp>.log, after a
 // header with the date, kernel, llama.cpp commit, model and exact command.
-// At the end it prints the timing lines and the run_limited summary.
+// llama-completion runs with build/libtoken_timer.so preloaded (#9), which
+// writes one row per forward pass to results/raw/mmap_<limit>_<timestamp>.tokens.csv.
+// At the end it prints the timing lines, the run_limited summary and the
+// per-token stats (scripts/analysis/token_stats.py).
 //
 // Exit code: run_limited.sh's, which is llama-completion's (137 = OOM-killed).
 //
@@ -55,6 +58,8 @@ static const char *const llama_args[] = {
 #define DROP_CACHES "scripts/bench/drop_caches.sh"
 #define RUN_LIMITED "scripts/bench/run_limited.sh"
 #define RAW_DIR "results/raw"
+#define TOKEN_TIMER "build/libtoken_timer.so"   // per-token latency (#9)
+#define TOKEN_STATS "scripts/analysis/token_stats.py"
 
 // Run argv as a child process and wait for it. If out_fd >= 0, the child's
 // stdout and stderr go there. Returns the exit code, 128+signal if it was
@@ -180,6 +185,10 @@ int main(int argc, char *argv[])
 
     if (chdir_repo_root() < 0)
         return 1;
+    if (access(TOKEN_TIMER, R_OK) < 0) {
+        fprintf(stderr, "missing %s (run make)\n", TOKEN_TIMER);
+        return 1;
+    }
     if (access(LLAMA, X_OK) < 0) {
         fprintf(stderr, "missing %s (run scripts/env/build_llama.sh)\n", LLAMA);
         return 1;
@@ -215,19 +224,34 @@ int main(int argc, char *argv[])
     char log_path[256];
     snprintf(log_path, sizeof(log_path), RAW_DIR "/mmap_%s_%s.log", label, stamp);
     mkdir(RAW_DIR, 0755);  // usually exists already
+
+    // Per-token CSV next to the log. LD_PRELOAD and TT_CSV get absolute
+    // paths so they don't depend on the directory run_limited.sh runs in.
+    char root[3072], tt_preload[3200], tt_csv[3400], csv_path[256];
+    if (!getcwd(root, sizeof(root))) {
+        perror("getcwd");
+        return 1;
+    }
+    snprintf(csv_path, sizeof(csv_path), RAW_DIR "/mmap_%s_%s.tokens.csv", label, stamp);
+    snprintf(tt_preload, sizeof(tt_preload), "LD_PRELOAD=%s/" TOKEN_TIMER, root);
+    snprintf(tt_csv, sizeof(tt_csv), "TT_CSV=%s/%s", root, csv_path);
     int log_fd = open(log_path, O_WRONLY | O_CREAT | O_EXCL, 0644);
     if (log_fd < 0) {
         perror(log_path);
         return 1;
     }
 
-    // Full command: run_limited.sh <limit> llama-completion <args...>
-    const char *cmd[N_LLAMA_ARGS + 3];
-    cmd[0] = RUN_LIMITED;
-    cmd[1] = limit;
+    // Full command: run_limited.sh <limit> env LD_PRELOAD=<timer> TT_CSV=<csv> llama-completion <args...>
+    const char *cmd[N_LLAMA_ARGS + 6];
+    size_t c = 0;
+    cmd[c++] = RUN_LIMITED;
+    cmd[c++] = limit;
+    cmd[c++] = "env";
+    cmd[c++] = tt_preload;
+    cmd[c++] = tt_csv;
     for (size_t i = 0; i < N_LLAMA_ARGS; i++)
-        cmd[2 + i] = llama_args[i];
-    cmd[N_LLAMA_ARGS + 2] = NULL;
+        cmd[c++] = llama_args[i];
+    cmd[c] = NULL;
 
     // Header
     struct utsname u;
@@ -253,7 +277,7 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    printf("log: %s\n", log_path);
+    printf("log: %s\ntokens: %s\n", log_path, csv_path);
     fflush(stdout);
 
     const char *drop[] = {DROP_CACHES, NULL};
@@ -270,6 +294,11 @@ int main(int argc, char *argv[])
     close(log_fd);
 
     print_summary(log_path);
+    if (access(csv_path, R_OK) == 0) {
+        fflush(stdout);
+        const char *stats[] = {TOKEN_STATS, csv_path, NULL};
+        run(stats, -1);
+    }
     if (rc != 0)
         fprintf(stderr, "run failed: exit %d%s\n", rc,
                 rc == 137 ? " (OOM-killed: run is invalid)" : "");
