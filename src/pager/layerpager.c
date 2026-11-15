@@ -1,0 +1,157 @@
+/*
+ * layerpager.c - LayerPager region setup and teardown (#14).
+ *
+ * lp_open builds the region that replaces llama.cpp's mmap of the model:
+ * anonymous, read-only, the size of the file, registered with userfaultfd so
+ * every first touch of a page comes to us. The fault handler (#15) fills pages
+ * from the file with UFFDIO_COPY.
+ *
+ * mmap/munmap/madvise are called as raw syscalls: once this library is loaded
+ * with LD_PRELOAD as the shim that intercepts those functions (#17), calling
+ * the libc versions from in here would come straight back into the shim.
+ */
+#define _GNU_SOURCE
+#include "lp_internal.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/userfaultfd.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#ifndef UFFD_USER_MODE_ONLY
+#define UFFD_USER_MODE_ONLY 1
+#endif
+#ifndef USERFAULTFD_IOC_NEW
+#define USERFAULTFD_IOC_NEW _IO(0xAA, 0x00)
+#endif
+
+static void *raw_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
+    return (void *)syscall(SYS_mmap, addr, len, prot, flags, fd, off);
+}
+static int raw_munmap(void *addr, size_t len) { return (int)syscall(SYS_munmap, addr, len); }
+static int raw_madvise(void *addr, size_t len, int advice) { return (int)syscall(SYS_madvise, addr, len, advice); }
+
+/* vm.unprivileged_userfaultfd is 0 on the VCL VM and /dev/userfaultfd is
+ * root-only, so the user-mode-only syscall is the path that works (#2, #13).
+ * With it, kernel-mode accesses to a missing page fail with EFAULT instead of
+ * faulting to us, so nothing may read() straight into the region. */
+static int open_uffd(void) {
+    int fd = (int)syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY);
+    if (fd >= 0) return fd;
+    int err = errno;
+    int dev = open("/dev/userfaultfd", O_RDWR | O_CLOEXEC);
+    if (dev >= 0) {
+        fd = ioctl(dev, USERFAULTFD_IOC_NEW, O_CLOEXEC | O_NONBLOCK);
+        close(dev);
+        if (fd >= 0) return fd;
+    }
+    errno = err;
+    return -1;
+}
+
+static void free_pager(lp_pager_t *p) {
+    if (p->base) raw_munmap(p->base, p->len);
+    if (p->uffd >= 0) close(p->uffd);
+    if (p->io.fd >= 0) lp_io_close(&p->io);
+    free(p->page_state);
+    free(p->ranges);
+    free(p);
+}
+
+lp_pager_t *lp_open(const char *gguf_path, const lp_range_t *ranges, size_t n_ranges,
+                    const lp_config_t *cfg, void **base_out, size_t *len_out) {
+    lp_pager_t *p = calloc(1, sizeof *p);
+    if (!p) return NULL;
+    p->uffd = -1;
+    p->io.fd = -1;
+    int err;
+
+    if ((err = lp_io_open(&p->io, gguf_path)) != 0) goto fail_err;
+    if (p->io.size == 0) { err = -EINVAL; goto fail_err; }
+    p->len = (size_t)((p->io.size + LP_PAGE - 1) & ~(uint64_t)(LP_PAGE - 1));
+    p->n_pages = p->len / LP_PAGE;
+
+    p->page_state = calloc(p->n_pages, 1);
+    if (!p->page_state) goto fail;
+    if (n_ranges) {
+        p->ranges = malloc(n_ranges * sizeof *ranges);
+        if (!p->ranges) goto fail;
+        memcpy(p->ranges, ranges, n_ranges * sizeof *ranges);
+        p->n_ranges = n_ranges;
+    }
+    if (cfg) p->cfg = *cfg;
+    if (!p->cfg.io_chunk) p->cfg.io_chunk = LP_DEFAULT_IO_CHUNK;
+
+    if ((p->uffd = open_uffd()) < 0) goto fail;
+    struct uffdio_api api = { .api = UFFD_API, .features = 0 };
+    if (ioctl(p->uffd, UFFDIO_API, &api) == -1) goto fail;
+
+    /* Read-only like llama.cpp's own mapping: UFFDIO_COPY can still fill it,
+     * and a stray write from llama.cpp would crash instead of corrupting weights. */
+    void *base = raw_mmap(NULL, p->len, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) goto fail;
+    p->base = base;
+    /* Keep 4 KiB pages so eviction and the memory budget work page by page. */
+    raw_madvise(p->base, p->len, MADV_NOHUGEPAGE);
+
+    struct uffdio_register reg = {
+        .range = { .start = (uintptr_t)p->base, .len = p->len },
+        .mode = UFFDIO_REGISTER_MODE_MISSING,
+    };
+    if (ioctl(p->uffd, UFFDIO_REGISTER, &reg) == -1) goto fail;
+    p->uffd_ioctls = reg.ioctls;
+    if (!(reg.ioctls & ((uint64_t)1 << _UFFDIO_COPY))) { err = -ENOTSUP; goto fail_err; }
+
+    *base_out = p->base;
+    *len_out = (size_t)p->io.size;
+    return p;
+
+fail:
+    err = -errno;
+fail_err:
+    free_pager(p);
+    errno = -err;
+    return NULL;
+}
+
+int lp_unmap(lp_pager_t *p, void *addr, size_t len) {
+    uintptr_t lo = (uintptr_t)addr & ~(uintptr_t)(LP_PAGE - 1);
+    uintptr_t hi = ((uintptr_t)addr + len + LP_PAGE - 1) & ~(uintptr_t)(LP_PAGE - 1);
+    uintptr_t rlo = (uintptr_t)p->base, rhi = rlo + p->len;
+    if (lo < rlo) lo = rlo;
+    if (hi > rhi) hi = rhi;
+    if (lo >= hi) return 0;   /* not ours */
+
+    /* Mark first, then unmap: once the fault handler and prefetcher exist
+     * (#15, #19) they check this before filling a page. */
+    for (uintptr_t a = lo; a < hi; a += LP_PAGE)
+        p->page_state[(a - rlo) / LP_PAGE] |= LP_PG_GONE;
+    if (raw_munmap((void *)lo, hi - lo) == -1) return -errno;
+    return 0;
+}
+
+void lp_close(lp_pager_t *p) {
+    if (!p) return;
+    /* Unmap only runs of pages llama.cpp hasn't already unmapped: an address
+     * it gave back may belong to some other mapping by now. */
+    size_t i = 0;
+    while (i < p->n_pages) {
+        if (p->page_state[i] & LP_PG_GONE) { i++; continue; }
+        size_t j = i;
+        while (j < p->n_pages && !(p->page_state[j] & LP_PG_GONE)) j++;
+        raw_munmap(p->base + i * LP_PAGE, (j - i) * LP_PAGE);
+        i = j;
+    }
+    p->base = NULL;   /* already handled above */
+    free_pager(p);
+}
+
+void lp_get_stats(const lp_pager_t *p, lp_stats_t *out) {
+    (void)p;
+    memset(out, 0, sizeof *out);   /* counters arrive with the fault handler (#15) */
+}
