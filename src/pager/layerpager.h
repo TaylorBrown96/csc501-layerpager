@@ -8,7 +8,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Byte range of one layer inside the GGUF file (from scripts/analysis/gguf_layers.py). */
+/* One extent (contiguous byte range) of a layer inside the GGUF file: one row of
+ * `scripts/analysis/gguf_layers.py --csv`. A layer can have more than one extent
+ * (layer 21 of qwen2.5-3b has two), so treat a layer as the list of its extents. */
 typedef struct {
     int      layer;      /* -1 for non-layer tensors (embeddings, output) */
     uint64_t file_off;   /* absolute offset in the file */
