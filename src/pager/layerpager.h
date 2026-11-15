@@ -22,6 +22,8 @@ typedef struct {
     int    evict_behind;     /* drop layer i-1 when entering layer i */
     size_t io_chunk;         /* bytes per O_DIRECT read */
     int    io_threads;       /* background loader threads */
+    size_t budget;           /* most bytes of the region resident at once; 0 = no limit.
+                                Over budget, the pager evicts before it fills. */
 } lp_config_t;
 
 /* Default io_chunk (#16), from the fio numbers in docs/experiment-plan.md (#12):
@@ -56,8 +58,10 @@ void lp_close(lp_pager_t *p);
 
 /* Counters for the benchmark harness. */
 typedef struct {
-    uint64_t faults, prefetch_hits, bytes_read, evictions;
-    uint64_t stall_ns;   /* time the model thread waited on a fault */
+    uint64_t faults, prefetch_hits, bytes_read;
+    uint64_t evictions;       /* chunks evicted to stay under cfg.budget */
+    uint64_t stall_ns;        /* time the model thread waited on a fault */
+    uint64_t peak_resident;   /* most bytes of the region resident at once */
 } lp_stats_t;
 void lp_get_stats(const lp_pager_t *p, lp_stats_t *out);
 

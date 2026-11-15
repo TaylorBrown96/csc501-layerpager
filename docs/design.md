@@ -82,6 +82,29 @@ thread. If the copy still dominates, the fallback is a cheaper install: a
 shmem-backed region with `UFFDIO_CONTINUE` (minor faults) reads straight into
 the pages and maps them without copying (#21).
 
+**Memory budget (#17).** Swap is off in the cgroup, so the kernel can't
+reclaim the pager's anonymous pages: going over `memory.max` means an OOM kill.
+So the pager enforces its own budget, `LP_BUDGET`. Set it to the cap minus
+llama.cpp's own memory; `850M` works at 50%. Before a fill that would go over
+the budget, it evicts whole chunks with `MADV_DONTNEED`, oldest fill first
+(FIFO), and never the chunk being filled. This is correct but deliberately not
+smart: on llama.cpp's cyclic access it re-reads almost the whole model every
+token, just like mmap. #20 replaces it with layer-aware eviction. Resident
+pages are counted on transitions (filled, evicted, unmapped), and the count
+matches `mincore` exactly (`build/lp_fault_test`).
+
+Measured with `scripts/bench/check_identical.sh 50% 850M` (demand paging only,
+before prefetch):
+- **Correct and within the cap:** identical output to plain mmap, and the
+  cgroup's `memory.peak` was 952 MiB against the 1003 MiB cap. The pager's own
+  peak was 849.7 MiB, there was no OOM kill, and `max_events` was 0, so the
+  kernel never had to reclaim.
+- **As slow as mmap, as expected:** 0.54-0.57 tok/s against mmap's 0.60, with
+  60.7 GiB read for 32 tokens.
+- **The page cache stays flat:** after the run, the only cached parts of the
+  model are its first 6.1 MB (llama.cpp's own buffered read of the 5.96 MB
+  header) and its last page. None of the weights the pager read are cached.
+
 ## Prefetch and eviction
 - Entering layer i: queue layer i+1 (and i+2 if budget allows)
 - Evict layer i-1 with MADV_DONTNEED
