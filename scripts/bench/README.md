@@ -42,8 +42,17 @@ own memory under the cap. Leave about 125 MiB of the cap for llama.cpp's own
 memory: with prefetch, the cgroup peaks at about budget + 110 MiB. So use
 375M / 875M / 1375M for the 25 / 50 / 75% caps.
 
+Tuned settings per cap (#21, `docs/design.md` "Tuning"), all with
+`LP_IO_THREADS=3 LP_IO_CHUNK=4M`:
+
+| cap | `LP_BUDGET` | `LP_PREFETCH_DEPTH` |
+|---|---|---|
+| 25% | 375M | 1 |
+| 50% | 875M | 1 |
+| 75% | 1375M | 2 |
+
 Other settings (see `src/pager/lp_shim.c`):
-- `LP_IO_THREADS`: prefetch threads, default 2. `0` means no prefetch.
+- `LP_IO_THREADS`: prefetch threads, default 3. `0` means no prefetch.
 - `LP_PREFETCH_DEPTH`: streamed layers to prefetch ahead, default 2, as far as
   the budget allows.
 - `LP_TRIPWIRES=0`: no layer tracking. That also turns off eviction and prefetch.

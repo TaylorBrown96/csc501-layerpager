@@ -20,7 +20,8 @@
  * unit the model has already passed is dropped.
  *
  * Several workers are needed because UFFDIO_COPY costs about 1.9 us per page
- * (#15), which caps one thread at about 1.6 GB/s.
+ * (#15), which caps one thread at about 1.6 GB/s. The default of 3 comes from
+ * the #21 sweep (docs/design.md, "Tuning").
  */
 #define _GNU_SOURCE
 #include "lp_internal.h"
@@ -31,7 +32,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define LP_DEFAULT_IO_THREADS 2
+#define LP_DEFAULT_IO_THREADS 3   /* #21: 10-17% faster than 2 at every cap; 1 can't keep up */
 #define LP_DEFAULT_PREFETCH_DEPTH 2
 #define LP_JOB_CAP 4096
 
