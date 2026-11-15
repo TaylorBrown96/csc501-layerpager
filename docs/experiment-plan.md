@@ -84,3 +84,69 @@ about the same: each token reads nearly the whole model, because LRU evicts
 the pages the next pass needs. Rough best case at 50% (reading about 1 GB per
 token at about 1.1 GB/s) is about 1.9x over mmap, so the 1.5x target has only
 a little headroom. #12 should confirm the bandwidth with fio.
+(#12 measured it: O_DIRECT reads are much faster than 1.1 GB/s. See below.)
+
+## Best-case bound (#12)
+
+Bound per token = max(compute time, I/O time). Measured on 2026-11-14 on an
+idle VM (kernel 6.8.0-54-generic, llama.cpp `8ca4060b7`).
+
+**Compute time:** `scripts/bench/compute_time.sh` runs the baseline 1 command
+with no cap and a warm page cache. The median over 13 runs is **129 ms/token
+(7.7 tokens/s)**. The range was 114-208 ms: 9 runs fell between 114 and 138 ms,
+and 4 were between 181 and 208 ms. The VM reported no CPU steal, so the slow
+runs are probably other activity on the VM disturbing `-t 4` on 4 vCPUs. This
+is why every cell gets 10 runs and a median.
+
+**I/O bandwidth:** `scripts/bench/io_bandwidth.sh`, reading the model file on
+the local ext4 disk. Median of 10 runs (two sessions of 5, which agreed within
+about 10%), in MB/s (10^6 bytes per second):
+
+| chunk | 1 thread | 2 threads | 4 threads |
+|---|---|---|---|
+| O_DIRECT 256K | 1,744 | 3,475 | 6,564 |
+| O_DIRECT 1M | 2,794 | 5,323 | 9,893 |
+| O_DIRECT 4M | 7,075 | 11,068 | 17,550 |
+| buffered 1M (after `drop_caches.sh`) | 1,245 | | |
+
+One extra 1M x 4 run between the sessions read at only 3.1 GB/s, so a single
+measurement can be far off.
+
+The buffered rate is close to the ~1.1 GB/s that mmap reached under a cap
+(#4). With the same chunk size and one thread, O_DIRECT reads 2.8 GB/s and
+buffered reads 1.25 GB/s. So the limit for buffered reads (and for mmap) is the
+kernel's page cache path, not the disk.
+
+**The disk is almost certainly cached by the VCL host.** 17.5 GB/s is more
+than any single physical disk can deliver, so these O_DIRECT reads are very
+likely served from the host's memory cache of our disk image.
+`drop_caches.sh` clears the VM's page cache, but it can't clear the host's.
+Every config reads the same file, so this is fair between configs. Still, the
+report should say "cold VM cache" rather than "cold disk", and the results
+could change if the host drops its cache.
+
+**Bound per limit.** This assumes an ideal pager:
+- Every token touches 1834.8 MiB of weights: all 36 layers (1591.4 MiB) plus
+  `output` and `output_norm` (243.4 MiB). Only one ~1 KiB row of `token_embd`
+  is read per token, so it is left out.
+- About 100 MiB of the cap goes to non-weight memory (KV cache, compute
+  buffers, the binary). This is from the 82 MiB in #4, rounded up.
+- The pager keeps (cap - 100 MiB) of weights resident across tokens and reads
+  the rest every token.
+
+| cap | weights kept | read per token | I/O time at 1M x 4 threads | bound | mmap (#4) |
+|---|---|---|---|---|---|
+| 25% (501 MiB) | 402 MiB | 1433 MiB | 152 ms | 6.6 tok/s | 0.59 tok/s |
+| 50% (1003 MiB) | 904 MiB | 931 MiB | 99 ms | 7.7 tok/s (compute) | 0.60 tok/s |
+| 75% (1505 MiB) | 1406 MiB | 429 MiB | 45 ms | 7.7 tok/s (compute) | 0.58 tok/s |
+
+With parallel O_DIRECT reads, reading is not the limit at 50% or 75%. The
+bound is compute, about 13x faster than mmap at 50%, so the 1.5x target is not
+limited by the disk. The real limits will be the pager's own costs:
+- `UFFDIO_COPY` copies every byte read into the region (about 0.9 GiB per
+  token at 50%).
+- Loader threads share the 4 vCPUs with llama.cpp's 4 compute threads.
+
+With a single loader thread at 1 MiB (2.8 GB/s), the bound at 50% drops to
+about 2.9 tok/s, so the number of loader threads and the chunk size matter
+(#21).
