@@ -38,8 +38,17 @@ env LD_PRELOAD=$PWD/build/liblayerpager.so LP_MODEL=models/<model>.gguf LP_BUDGE
 ```
 
 `LP_BUDGET` (bytes like `850M`, or `50%` of the model file) keeps the pager's
-own memory under the cap. Leave room for llama.cpp's other memory: at 50% the
-cgroup peaked at 952 MiB with `LP_BUDGET=850M`.
+own memory under the cap. Leave about 125 MiB of the cap for llama.cpp's own
+memory: with prefetch, the cgroup peaks at about budget + 110 MiB. So use
+375M / 875M / 1375M for the 25 / 50 / 75% caps.
+
+Other settings (see `src/pager/lp_shim.c`):
+- `LP_IO_THREADS`: prefetch threads, default 2. `0` means no prefetch.
+- `LP_PREFETCH_DEPTH`: streamed layers to prefetch ahead, default 2, as far as
+  the budget allows.
+- `LP_TRIPWIRES=0`: no layer tracking. That also turns off eviction and prefetch.
+- `LP_TRACE=<file>`: write the layer-entry log as CSV.
+- `LP_IO_CHUNK`: bytes per read, default 4M.
 
 ## run_limited.sh
 

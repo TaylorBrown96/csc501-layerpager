@@ -7,7 +7,10 @@
  * threads, each tensor's pages are split between them (like ggml's threads)
  * and there's a barrier between tensors (ggml finishes one op before the
  * next). With a verify fd, each tensor's first and last byte is checked
- * against the file.
+ * against the file. With compute_ns_per_mib, thread 0 also sleeps that long
+ * per MiB of each tensor, standing in for llama.cpp's compute (about
+ * 73 us/MiB: 3.3 ms per ~45 MiB layer, #18), so prefetch has something to
+ * overlap with.
  */
 #ifndef LP_SIM_H
 #define LP_SIM_H
@@ -18,6 +21,7 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include <unistd.h>
 
 #define LP_SIM_MAX_THREADS 8
@@ -36,12 +40,13 @@ struct lp_sim {
     const lp_tensor_t *embd;
     pthread_barrier_t bar;
     int n_threads, n_passes, first_pass, verify_fd;
+    uint64_t compute_ns_per_mib;
     atomic_ulong bad;          /* bytes that didn't match the file */
 };
 
 /* Read every page of t that thread k of n owns (page index % n == k), plus
  * the tensor's first and last byte (thread 0). */
-static void lp_sim_touch(struct lp_sim *s, const lp_tensor_t *t, int k, int n) {
+static inline void lp_sim_touch(struct lp_sim *s, const lp_tensor_t *t, int k, int n) {
     volatile char sink;
     uint64_t first = t->off & ~(uint64_t)(LP_PAGE - 1);
     size_t idx = 0;
@@ -57,13 +62,18 @@ static void lp_sim_touch(struct lp_sim *s, const lp_tensor_t *t, int k, int n) {
             if (pread(s->verify_fd, &fb, 1, (off_t)(t->off + t->size - 1)) != 1 || fb != b)
                 atomic_fetch_add(&s->bad, 1);
         }
+        if (s->compute_ns_per_mib) {
+            uint64_t ns = (uint64_t)((double)t->size / 1048576.0 * (double)s->compute_ns_per_mib);
+            struct timespec ts = { (time_t)(ns / 1000000000ull), (long)(ns % 1000000000ull) };
+            nanosleep(&ts, NULL);
+        }
     }
     (void)sink;
 }
 
 struct lp_sim_worker { struct lp_sim *s; int k; };
 
-static void *lp_sim_thread(void *arg) {
+static inline void *lp_sim_thread(void *arg) {
     struct lp_sim_worker *w = arg;
     struct lp_sim *s = w->s;
     for (int pass = s->first_pass; pass < s->first_pass + s->n_passes; pass++) {
@@ -83,10 +93,10 @@ static void *lp_sim_thread(void *arg) {
 /* Run n_passes forward passes with n_threads threads. Passes are numbered
  * from first_pass (that picks the token_embd row). Returns the number of
  * bytes that didn't match the file (0 if verify_fd < 0). */
-static unsigned long lp_sim_run(lp_pager_t *p, const char *base, int n_threads, int first_pass, int n_passes,
-                                int verify_fd) {
+static inline unsigned long lp_sim_run_ex(lp_pager_t *p, const char *base, int n_threads, int first_pass, int n_passes,
+                                   int verify_fd, uint64_t compute_ns_per_mib) {
     struct lp_sim s = { .base = base, .n_threads = n_threads, .n_passes = n_passes, .first_pass = first_pass,
-                        .verify_fd = verify_fd };
+                        .verify_fd = verify_fd, .compute_ns_per_mib = compute_ns_per_mib };
     s.seq = malloc(((size_t)p->n_layers * LP_SIM_N_ORDER + 2) * sizeof *s.seq);
     char name[96];
     for (int L = 0; L < p->n_layers; L++)
@@ -109,6 +119,11 @@ static unsigned long lp_sim_run(lp_pager_t *p, const char *base, int n_threads, 
     pthread_barrier_destroy(&s.bar);
     free(s.seq);
     return atomic_load(&s.bad);
+}
+
+static inline unsigned long lp_sim_run(lp_pager_t *p, const char *base, int n_threads, int first_pass, int n_passes,
+                                int verify_fd) {
+    return lp_sim_run_ex(p, base, n_threads, first_pass, n_passes, verify_fd, 0);
 }
 
 #endif
