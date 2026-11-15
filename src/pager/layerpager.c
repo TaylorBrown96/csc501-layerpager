@@ -61,6 +61,8 @@ static void free_pager(lp_pager_t *p) {
     if (p->io.fd >= 0) lp_io_close(&p->io);
     free(p->page_state);
     free(p->ranges);
+    free(p->fifo);
+    free(p->in_fifo);
     free(p);
 }
 
@@ -89,6 +91,13 @@ lp_pager_t *lp_open(const char *gguf_path, const lp_range_t *ranges, size_t n_ra
     if (cfg) p->cfg = *cfg;
     if (!p->cfg.io_chunk) p->cfg.io_chunk = LP_DEFAULT_IO_CHUNK;
     if (p->cfg.io_chunk % LP_PAGE) { err = -EINVAL; goto fail_err; }
+    /* The budget must hold at least the chunk being filled plus one more. */
+    if (p->cfg.budget && p->cfg.budget < 2 * p->cfg.io_chunk) { err = -EINVAL; goto fail_err; }
+    p->budget_pages = p->cfg.budget / LP_PAGE;
+    p->n_chunks = (p->len + p->cfg.io_chunk - 1) / p->cfg.io_chunk;
+    p->fifo = calloc(p->n_chunks, sizeof *p->fifo);
+    p->in_fifo = calloc(p->n_chunks, 1);
+    if (!p->fifo || !p->in_fifo) goto fail;
 
     if ((p->uffd = open_uffd()) < 0) goto fail;
     struct uffdio_api api = { .api = UFFD_API, .features = 0 };
@@ -135,8 +144,14 @@ int lp_unmap(lp_pager_t *p, void *addr, size_t len) {
     /* Mark first, then unmap, so the handler (and prefetcher, #19) stop
      * choosing these pages. A fill already in flight just gets ENOENT from
      * UFFDIO_COPY once the range is gone, and the handler skips it. */
-    for (uintptr_t a = lo; a < hi; a += LP_PAGE)
-        __atomic_fetch_or(&p->page_state[(a - rlo) / LP_PAGE], LP_PG_GONE, __ATOMIC_RELEASE);
+    size_t gone = 0, freed = 0;
+    for (uintptr_t a = lo; a < hi; a += LP_PAGE) {
+        uint8_t old = __atomic_fetch_or(&p->page_state[(a - rlo) / LP_PAGE], LP_PG_GONE, __ATOMIC_ACQ_REL);
+        gone += !(old & LP_PG_GONE);
+        freed += (old & (LP_PG_GONE | LP_PG_PRESENT)) == LP_PG_PRESENT;   /* munmap frees it */
+    }
+    atomic_fetch_add(&p->gone_pages, gone);
+    atomic_fetch_sub(&p->resident_pages, freed);
     if (raw_munmap((void *)lo, hi - lo) == -1) return -errno;
     return 0;
 }
@@ -165,4 +180,5 @@ void lp_get_stats(const lp_pager_t *p, lp_stats_t *out) {
     out->bytes_read = atomic_load(&q->bytes_read);
     out->evictions = atomic_load(&q->evictions);
     out->stall_ns = atomic_load(&q->stall_ns);
+    out->peak_resident = atomic_load(&q->peak_resident);
 }

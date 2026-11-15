@@ -26,6 +26,11 @@ all: $(BUILD)/lp_fault_test
 $(BUILD)/lp_fault_test: src/tools/lp_fault_test.c $(PAGER_SRC) $(PAGER_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc/pager -o $@ src/tools/lp_fault_test.c $(PAGER_SRC) $(LDFLAGS)
 
+# The LD_PRELOAD shim: the pager plus mmap/munmap/madvise interposition (#17)
+all: $(BUILD)/liblayerpager.so
+$(BUILD)/liblayerpager.so: src/pager/lp_shim.c $(PAGER_SRC) $(PAGER_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -shared -fPIC -Isrc/pager -o $@ src/pager/lp_shim.c $(PAGER_SRC) -ldl $(LDFLAGS)
+
 $(BUILD)/uffd_check: src/tools/uffd_check.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 

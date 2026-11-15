@@ -4,6 +4,7 @@ Owner: Ayden (with Taylor on experiment runs)
 
 | Script | What it does |
 |--------|--------------|
+| `check_identical.sh` | checks that llama.cpp generates the same text on LayerPager as on plain mmap, optionally under a cap (#17) |
 | `drop_caches.sh`   | cold-cache reset before every run |
 | `run_limited.sh`   | runs a command under a cgroup v2 memory cap and reports what the cgroup saw |
 | `verify_limit.sh`  | checks that the cap is really enforced (run once per VM) |
@@ -13,6 +14,32 @@ Owner: Ayden (with Taylor on experiment runs)
 
 Configs: `mmap`, `madvise` (MADV_SEQUENTIAL + MADV_WILLNEED), `layerpager`.
 Limits: 25%, 50%, 75% of the model file size.
+
+## check_identical.sh
+
+```bash
+make                                         # builds build/liblayerpager.so
+scripts/bench/check_identical.sh             # no cap, about 30 s
+scripts/bench/check_identical.sh 50% 850M    # pager run under a 50% cap with LP_BUDGET=850M
+```
+
+Runs the baseline 1 `llama-completion` command on plain mmap, then again on
+LayerPager (`LD_PRELOAD=build/liblayerpager.so`). With a cap, the LayerPager
+run goes through `run_limited.sh`. It prints the pager's stats line, the
+timings, `run_limited`'s summary, and how many of the model's pages are in the
+page cache afterwards, then compares the two outputs byte for byte. Exit 0
+means they are identical.
+
+How to run the `layerpager` config by hand:
+
+```bash
+env LD_PRELOAD=$PWD/build/liblayerpager.so LP_MODEL=models/<model>.gguf LP_BUDGET=850M \
+  third_party/llama.cpp/build/bin/llama-completion -m models/<model>.gguf --load-mode mmap ...
+```
+
+`LP_BUDGET` (bytes like `850M`, or `50%` of the model file) keeps the pager's
+own memory under the cap. Leave room for llama.cpp's other memory: at 50% the
+cgroup peaked at 952 MiB with `LP_BUDGET=850M`.
 
 ## run_limited.sh
 
