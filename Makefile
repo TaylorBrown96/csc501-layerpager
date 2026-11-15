@@ -4,7 +4,7 @@ LDFLAGS ?= -pthread
 BUILD   := build
 
 .PHONY: all clean
-all: $(BUILD)/uffd_check
+all: $(BUILD)/uffd_check $(BUILD)/baseline_mmap
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -47,6 +47,9 @@ $(BUILD)/liblayerpager.so: src/pager/lp_shim.c $(PAGER_SRC) $(PAGER_HDR) | $(BUI
 	$(CC) $(CFLAGS) -shared -fPIC -Isrc/pager -o $@ src/pager/lp_shim.c $(PAGER_SRC) -ldl $(LDFLAGS)
 
 $(BUILD)/uffd_check: src/tools/uffd_check.c | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
+
+$(BUILD)/baseline_mmap: src/tools/baseline_mmap.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
 clean:
