@@ -11,6 +11,7 @@ Owner: Ayden (with Taylor on experiment runs)
 | `io_bandwidth.sh`  | measures how fast the model file can be read (fio, O_DIRECT and buffered): the I/O half of the best-case bound (#12) |
 | `compute_time.sh`  | measures generation ms/token with no cap and a warm cache: the compute half of the best-case bound (#12) |
 | `build/baseline_mmap` | baseline 1 (#7): one cold-cache plain-mmap llama.cpp run under a cap. Source in `src/tools/baseline_mmap.c`, built by `make` |
+| `build/libmadvise_shim.so` | baseline 2 (#8): `LD_PRELOAD` shim adding `MADV_SEQUENTIAL` + `MADV_WILLNEED` to the plain mmap. Source in `src/tools/madvise_shim.c`, built by `make` |
 | `run_matrix.sh`    | planned (#11): configs x limits x 10 runs, writes `results/raw/` |
 
 Configs: `mmap`, `madvise` (MADV_SEQUENTIAL + MADV_WILLNEED), `layerpager`.
@@ -118,6 +119,36 @@ command). Works from any directory.
 - When the run ends it prints llama.cpp's prompt/eval timings, major faults,
   file system inputs and the `run_limited` summary.
 - Exits with the run's exit code (137 = OOM-killed, the run is invalid).
+
+## libmadvise_shim.so (baseline 2)
+
+```bash
+make                                         # builds build/libmadvise_shim.so
+scripts/bench/drop_caches.sh
+scripts/bench/run_limited.sh 50% env LD_PRELOAD=$PWD/build/libmadvise_shim.so \
+  MA_MODEL=models/qwen2.5-3b-instruct-q4_k_m.gguf \
+  third_party/llama.cpp/build/bin/llama-completion <baseline 1 arguments>
+```
+
+An `LD_PRELOAD` shim (`src/tools/madvise_shim.c`) that leaves llama.cpp on
+plain mmap and only adds hints to the model mapping: `MADV_SEQUENTIAL` and
+`MADV_WILLNEED`, both on the whole mapping, once, right after llama.cpp maps
+it. The defaults are the `madvise` config. Nothing else needs setting.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MA_MODEL` | unset | the GGUF file. Unset = the shim does nothing (plain mmap) |
+| `MA_SEQUENTIAL` | `1` | `0` = no `MADV_SEQUENTIAL` |
+| `MA_WILLNEED` | `file` | `file` (whole file once), `layer` (next layer as the model advances) or `off` |
+| `MA_DEPTH` | `1` | layers ahead to `WILLNEED` in `layer` mode |
+
+`layer` mode was measured and rejected: it was never faster and was slower at
+25% (`docs/design.md`, "Baseline 2"). It stays for reruns of that comparison.
+
+It prints a stats line on stderr at the end:
+`madvise_shim: seq=1 willneed=file depth=1 trips=0 unit_entries=0 willneed_calls=1 willneed=2007.4 MiB failed=0`.
+`failed` should be 0. In `layer` mode `unit_entries` should be about 37 per
+forward pass (36 layers + output).
 
 ## verify_limit.sh
 
