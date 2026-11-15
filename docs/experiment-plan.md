@@ -80,6 +80,22 @@ First run at 50% (cold cache): 0.54 tok/s eval, 207,764 major faults,
 `memory.peak` 1003 MiB (within the cap), no OOM. Generated text is identical
 to the #4 run with the same seed.
 
+## Baseline 2: mmap + madvise (#8)
+
+The baseline 1 command with `build/libmadvise_shim.so` preloaded. It adds
+`MADV_SEQUENTIAL` and a whole-file `MADV_WILLNEED` to llama.cpp's mapping
+(see `docs/design.md`, "Baseline 2", for why not per layer):
+
+```
+scripts/bench/run_limited.sh <pct>% env LD_PRELOAD=$PWD/build/libmadvise_shim.so \
+  MA_MODEL=models/qwen2.5-3b-instruct-q4_k_m.gguf \
+  third_party/llama.cpp/build/bin/llama-completion <baseline 1 arguments>
+```
+
+Cold cache, single runs: 0.82 / 0.95 / 0.88 tok/s at 25 / 50 / 75%,
+vs 0.55 / 0.58 / 0.59 for plain mmap in the same session. Output identical to
+plain mmap, no OOM, peak within the cap. Data: `results/madvise_modes.csv`.
+
 ## VM (#1)
 
 Both VMs (Taylor's and Ayden's) match:
