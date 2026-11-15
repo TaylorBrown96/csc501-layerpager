@@ -51,6 +51,12 @@ all: $(BUILD)/libmadvise_shim.so
 $(BUILD)/libmadvise_shim.so: src/tools/madvise_shim.c src/pager/lp_gguf.c src/pager/lp_gguf.h | $(BUILD)
 	$(CC) $(CFLAGS) -shared -fPIC -Isrc/pager -o $@ src/tools/madvise_shim.c src/pager/lp_gguf.c -ldl $(LDFLAGS)
 
+# Per-token latency: times every llama_process() pass, LD_PRELOAD shim (#9)
+LLAMA_INC := -Ithird_party/llama.cpp/include -Ithird_party/llama.cpp/ggml/include
+all: $(BUILD)/libtoken_timer.so
+$(BUILD)/libtoken_timer.so: src/tools/token_timer.c | $(BUILD)
+	$(CC) $(CFLAGS) -shared -fPIC $(LLAMA_INC) -o $@ $< -ldl $(LDFLAGS)
+
 $(BUILD)/uffd_check: src/tools/uffd_check.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 

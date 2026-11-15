@@ -12,6 +12,7 @@ Owner: Ayden (with Taylor on experiment runs)
 | `compute_time.sh`  | measures generation ms/token with no cap and a warm cache: the compute half of the best-case bound (#12) |
 | `build/baseline_mmap` | baseline 1 (#7): one cold-cache plain-mmap llama.cpp run under a cap. Source in `src/tools/baseline_mmap.c`, built by `make` |
 | `build/libmadvise_shim.so` | baseline 2 (#8): `LD_PRELOAD` shim adding `MADV_SEQUENTIAL` + `MADV_WILLNEED` to the plain mmap. Source in `src/tools/madvise_shim.c`, built by `make` |
+| `build/libtoken_timer.so` | per-token latency (#9): `LD_PRELOAD` shim that times every forward pass and writes a CSV; `scripts/analysis/token_stats.py` turns it into mean / p99 / tokens/sec. Source in `src/tools/token_timer.c` |
 | `run_matrix.sh`    | planned (#11): configs x limits x 10 runs, writes `results/raw/` |
 
 Configs: `mmap`, `madvise` (MADV_SEQUENTIAL + MADV_WILLNEED), `layerpager`.
@@ -113,6 +114,8 @@ Runs `drop_caches.sh`, then `run_limited.sh <limit>` on stock
 (the `llama_args[]` array in `src/tools/baseline_mmap.c` is the recorded
 command). Works from any directory.
 
+- Writes `results/raw/mmap_<limit>_<timestamp>.tokens.csv`: one row per
+  forward pass from `libtoken_timer.so` (see below), and prints its stats at the end.
 - Writes `results/raw/mmap_<limit>_<timestamp>.log`. The header has the date,
   kernel, llama.cpp commit, model size, limit and a `# cmd:` line that can be
   pasted to rerun the exact command.
@@ -149,6 +152,51 @@ It prints a stats line on stderr at the end:
 `madvise_shim: seq=1 willneed=file depth=1 trips=0 unit_entries=0 willneed_calls=1 willneed=2007.4 MiB failed=0`.
 `failed` should be 0. In `layer` mode `unit_entries` should be about 37 per
 forward pass (36 layers + output).
+
+## libtoken_timer.so (per-token latency)
+
+```bash
+make                                         # builds build/libtoken_timer.so
+env LD_PRELOAD="$PWD/build/libtoken_timer.so" TT_CSV=results/raw/run.tokens.csv \
+  third_party/llama.cpp/build/bin/llama-completion <baseline 1 arguments>
+scripts/analysis/token_stats.py results/raw/run.tokens.csv
+```
+
+An `LD_PRELOAD` shim (`src/tools/token_timer.c`) that times every call to
+`llama_process()`, the one function in this llama.cpp version that runs a
+forward pass. It doesn't change llama.cpp or its output. Each generated token
+is one pass with one token in it, so each `gen` row is one token's latency,
+page faults included. Put it after the other shim with any config:
+`LD_PRELOAD="$PWD/build/libmadvise_shim.so $PWD/build/libtoken_timer.so"` or
+`LD_PRELOAD="$PWD/build/liblayerpager.so $PWD/build/libtoken_timer.so"`.
+Unset `TT_CSV` = it does nothing.
+
+The CSV, written when llama.cpp exits (nothing is written while it runs):
+
+| Column | Meaning |
+|---|---|
+| `pass` | 0, 1, 2, ... |
+| `kind` | `warmup` (before llama.cpp resets its timers), `prompt` (more than one token), `gen` (one token) |
+| `n_tokens` | tokens in the batch |
+| `start_ms` | when the pass started, ms after the first pass |
+| `latency_ms` | how long the pass took (`CLOCK_MONOTONIC` around `llama_process()`) |
+| `gap_ms` | time since the previous pass ended: sampling and printing |
+
+With the baseline 1 command there are 33 passes: 1 warmup, 1 prompt (7
+tokens) and 31 gen. The 32nd token comes out of the prompt pass. The `gen`
+latencies add up to llama.cpp's own `eval time` line to within 0.01%.
+
+`scripts/analysis/token_stats.py FILE_OR_DIR ...` prints one row per run (a
+directory is searched for `*tokens.csv`), plus an `ALL` row that pools every
+token when given several runs of one config. `--csv` writes CSV.
+
+| Column | Meaning |
+|---|---|
+| `mean_ms`, `p50_ms`, `max_ms` | over the run's `gen` passes |
+| `p99_ms` | nearest rank (the `ceil(0.99 n)`-th smallest). With 31 tokens that's the slowest one, so for a real p99 use the `ALL` row over a cell's 10 runs (310 tokens) |
+| `tok_s` | `n_gen / sum(latency)`: the same number as llama.cpp's `tokens per second` |
+| `e2e_tok_s` | also counts the gaps between passes |
+| `prompt_ms` | the prompt pass |
 
 ## verify_limit.sh
 
