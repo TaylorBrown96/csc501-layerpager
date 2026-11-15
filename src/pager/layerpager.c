@@ -56,6 +56,7 @@ static int open_uffd(void) {
 }
 
 static void free_pager(lp_pager_t *p) {
+    lp_prefetch_stop(p);  /* workers first: they use the uffd, the region and the file */
     lp_handler_stop(p);   /* before anything the handler uses goes away */
     if (p->base) raw_munmap(p->base, p->len);
     if (p->uffd >= 0) close(p->uffd);
@@ -152,6 +153,7 @@ lp_pager_t *lp_open(const char *gguf_path, const lp_range_t *ranges, size_t n_ra
     if (!(reg.ioctls & ((uint64_t)1 << _UFFDIO_COPY))) { err = -ENOTSUP; goto fail_err; }
 
     if ((err = lp_handler_start(p)) != 0) goto fail_err;
+    if ((err = lp_prefetch_start(p)) != 0) goto fail_err;
 
     *base_out = p->base;
     *len_out = (size_t)p->io.size;
@@ -190,6 +192,7 @@ int lp_unmap(lp_pager_t *p, void *addr, size_t len) {
 
 void lp_close(lp_pager_t *p) {
     if (!p) return;
+    lp_prefetch_stop(p);
     lp_handler_stop(p);
     /* Unmap only runs of pages llama.cpp hasn't already unmapped: an address
      * it gave back may belong to some other mapping by now. */
@@ -208,7 +211,9 @@ void lp_close(lp_pager_t *p) {
 void lp_get_stats(const lp_pager_t *p, lp_stats_t *out) {
     lp_pager_t *q = (lp_pager_t *)p;   /* atomic loads need a non-const pointer */
     out->faults = atomic_load(&q->faults);
-    out->prefetch_hits = atomic_load(&q->prefetch_hits);
+    out->prefetch_hits = atomic_load(&q->prefetch_pages);
+    out->prefetch_bytes = atomic_load(&q->prefetch_bytes);
+    out->late_faults = atomic_load(&q->late_faults);
     out->bytes_read = atomic_load(&q->bytes_read);
     out->evictions = atomic_load(&q->evictions);
     out->stall_ns = atomic_load(&q->stall_ns);

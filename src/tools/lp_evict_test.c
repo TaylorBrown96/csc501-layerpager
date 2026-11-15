@@ -58,7 +58,7 @@ int main(int argc, char **argv) {
 
     size_t budgets[] = { 400u << 20, 850u << 20, 1350u << 20 };
     for (size_t b = 0; b < sizeof budgets / sizeof budgets[0]; b++) {
-        lp_config_t cfg = { .budget = budgets[b] };
+        lp_config_t cfg = { .budget = budgets[b], .no_prefetch = 1 };   /* eviction alone; lp_prefetch_test covers both */
         void *bv;
         size_t flen;
         lp_pager_t *p = lp_open(model, NULL, 0, &cfg, &bv, &flen);

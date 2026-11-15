@@ -111,11 +111,11 @@ size_t lp_evict_unit(lp_pager_t *p, int unit) {
         while (pg < p->ext[i].end) {
             /* a run of pages that are present and neither pinned nor gone */
             uint8_t st = __atomic_load_n(&p->page_state[pg], __ATOMIC_ACQUIRE);
-            if (!(st & LP_PG_PRESENT) || (st & (LP_PG_PINNED | LP_PG_GONE))) { pg++; continue; }
+            if (!(st & LP_PG_PRESENT) || (st & (LP_PG_PINNED | LP_PG_GONE | LP_PG_INFLIGHT))) { pg++; continue; }
             size_t run = pg;
             while (run < p->ext[i].end) {
                 uint8_t s = __atomic_load_n(&p->page_state[run], __ATOMIC_ACQUIRE);
-                if (!(s & LP_PG_PRESENT) || (s & (LP_PG_PINNED | LP_PG_GONE))) break;
+                if (!(s & LP_PG_PRESENT) || (s & (LP_PG_PINNED | LP_PG_GONE | LP_PG_INFLIGHT))) break;
                 run++;
             }
             syscall(SYS_madvise, p->base + pg * LP_PAGE, (run - pg) * LP_PAGE, MADV_DONTNEED);   /* raw: see lp_shim.c */

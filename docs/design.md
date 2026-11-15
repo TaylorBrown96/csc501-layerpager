@@ -149,8 +149,56 @@ noise, an explicit hook in llama.cpp's layer loop (`cb_eval` or a patch) isn't
 needed.
 
 ## Prefetch and eviction
-- Prefetch (#19): entering layer i queues the next streamed layers (see below).
-- Wrap around at the last layer back to layer 0 for the next token.
+- Entering a unit queues prefetch of the units ahead (#19, below) and evicts
+  the previous unit if it's streamed (#20, below).
+- After the last layer comes the output unit, then layer 0 of the next token.
+
+### Prefetch (#19, `src/pager/lp_prefetch.c`)
+- **What gets queued.** When the model enters unit u (its tripwire), the
+  handler queues the units ahead in execution order that are missing pages:
+  up to `prefetch_depth` streamed layers (default 2), plus any pinned units
+  still cold on the first pass, which don't count toward the depth. A unit is
+  queued only while it fits in the budget (that's "i+2 only if it fits"), only
+  once at a time, and as `io_chunk`-sized jobs.
+- **Workers** (`io_threads`, default 2) take jobs in order and read and install
+  pages like the fault handler does. Several are needed because
+  `UFFDIO_COPY` caps one thread at about 1.6 GB/s (#15).
+- **No double fills.** Every fill, by a worker or by the handler, first claims
+  its pages with an atomic INFLIGHT bit. A page someone else holds is
+  skipped, and eviction never drops an INFLIGHT page. If the model faults on
+  a page a worker is still reading (a *late* fault), the handler fills just
+  that page, and whichever `UFFDIO_COPY` lands second gets `EEXIST`. So at most
+  that page is read twice, and nobody waits on anybody.
+- **Stale jobs are dropped.** A job for a unit the model has already passed is
+  skipped.
+- **Stats.** `prefetch_bytes`, `prefetch_hits` (pages installed by prefetch)
+  and `late_faults` sit next to `faults` and `bytes_read`. The shim's stats
+  line prints them. `LP_IO_THREADS=0` turns prefetch off.
+
+In `build/lp_prefetch_test` (the simulated model with llama.cpp-like compute
+time, 850 MiB budget), passes ran 2.65x faster with prefetch, and 90% of the
+bytes came from prefetch. Each pass read 1.4% more than the streamed layers,
+the budget held, and the layer log stayed exact. The test also caught a race
+that's fixed here: the handler used to check pages without claiming them, so
+a worker could read the same pages at the same time (4.8% extra reads).
+
+Measured on llama.cpp (`check_identical.sh`, 2 workers, depth 2):
+
+| cap | `LP_BUDGET` | tok/s | demand only (#20) | mmap (#4) | vs mmap | prefetched | cgroup peak |
+|---|---|---|---|---|---|---|---|
+| 25% (501 MiB) | 400M | 0.96 | 0.71 | 0.59 | 1.6x | 97.6% | 496 MiB |
+| 50% (1003 MiB) | 850M | 1.44-1.46 | 0.83-0.96 | 0.60 | 2.4x | 99.0% | 950 MiB |
+| 75% (1505 MiB) | 1350M | 1.89 | 1.29 | 0.58 | 3.3x | 99.5% | 1417 MiB |
+
+Every run had output identical to plain mmap, `oom_kill` 0 and `within_limit`
+yes. Prefetch threads at 50% gave 1 thread 1.14 tok/s (37,336 late faults,
+it can't keep up), 2 threads 1.46, and 3 threads 1.51 (0 late faults).
+
+**Leave about 125 MiB of the cap for llama.cpp's own memory.** With prefetch
+the pager uses its whole budget, and the cgroup peak was about budget + 110
+MiB: 496 of 501 MiB at 25% with 400M, and 491 with 380M. So use
+`LP_BUDGET` = cap - 125 MiB, which is about 375M / 875M / 1375M for 25 / 50 /
+75%. Choosing these per cap, along with depth and threads, is #21.
 
 ### Eviction and the resident set (#20, `src/pager/lp_policy.c`)
 With a budget (`LP_BUDGET`), the pager splits the units into **pinned** and

@@ -25,6 +25,7 @@ typedef struct {
     size_t budget;           /* most bytes of the region resident at once; 0 = no limit.
                                 Over budget, the pager evicts before it fills. */
     int    no_tripwires;     /* 1 = don't track which layer the model is in (#18) */
+    int    no_prefetch;      /* 1 = no prefetch threads (#19); io_threads 0 = the default, 2 */
 } lp_config_t;
 
 /* Default io_chunk (#16), from the fio numbers in docs/experiment-plan.md (#12):
@@ -59,7 +60,11 @@ void lp_close(lp_pager_t *p);
 
 /* Counters for the benchmark harness. */
 typedef struct {
-    uint64_t faults, prefetch_hits, bytes_read;
+    uint64_t faults;          /* fault messages handled (demand fills, duplicates and tripwires) */
+    uint64_t prefetch_hits;   /* pages installed by prefetch, ahead of the model (#19) */
+    uint64_t bytes_read;      /* bytes read from the file, demand and prefetch together */
+    uint64_t prefetch_bytes;  /* of those, bytes read by prefetch */
+    uint64_t late_faults;     /* faults on pages a prefetch was still reading */
     uint64_t evictions;       /* chunks evicted to stay under cfg.budget */
     uint64_t stall_ns;        /* time the model thread waited on a fault */
     uint64_t peak_resident;   /* most bytes of the region resident at once */
