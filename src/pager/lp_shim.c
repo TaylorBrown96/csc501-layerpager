@@ -18,7 +18,7 @@
  *                Unset or 0 = no limit.
  *   LP_IO_CHUNK  bytes per fill (default 4M; a multiple of 4K)
  *   LP_TRIPWIRES 0 = don't track which layer the model is in (#18; on by default)
- *   LP_IO_THREADS prefetch worker threads (#19; default 2, 0 = no prefetch)
+ *   LP_IO_THREADS prefetch worker threads (#19; default 3, 0 = no prefetch)
  *   LP_PREFETCH_DEPTH streamed layers to prefetch ahead (default 2, budget allowing)
  *   LP_TRACE     file to write the layer-entry log to at the end, as CSV
  *                (t_ms,unit; unit n_layers = the output tensors)

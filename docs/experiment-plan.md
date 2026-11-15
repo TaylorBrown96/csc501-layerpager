@@ -48,6 +48,17 @@ about 8.1 tokens/sec generation, 18 tokens/sec prompt.
   `scripts/bench/drop_caches.sh` (#6). Swap is off in the cgroup. Peak memory
   is the cgroup's `memory.peak`, and a run with `oom_kill > 0` is invalid.
   `scripts/bench/verify_limit.sh` checks the cap on a new VM.
+- The `layerpager` config is the same `llama-completion` command with the
+  pager preloaded, using the settings tuned in #21 (`docs/design.md`, "Tuning"):
+
+  ```
+  env LD_PRELOAD=$PWD/build/liblayerpager.so LP_MODEL=models/<model>.gguf \
+      LP_BUDGET=<375M|875M|1375M> LP_PREFETCH_DEPTH=<1|1|2> LP_IO_THREADS=3 LP_IO_CHUNK=4M \
+      third_party/llama.cpp/build/bin/llama-completion <same arguments>
+  ```
+
+  The three values are for the 25 / 50 / 75% caps. `LP_BUDGET` leaves about
+  125 MiB of the cap for llama.cpp's own memory.
 
 ## VM (#1)
 
