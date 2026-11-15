@@ -13,7 +13,10 @@
  *      without updating page_state) must be refilled on the next touch, not
  *      leave the thread waiting.
  *   5. The handler stops promptly when asked (lp_close).
- * A 120 s watchdog turns any hang (a fault nobody answers) into a failure.
+ *   6. Memory budget (#17): with a 64 MiB budget, two full scans and 4
+ *      random threads still read the right bytes, the pager never holds more
+ *      than the budget, and its resident count matches mincore.
+ * A 300 s watchdog turns any hang (a fault nobody answers) into a failure.
  *
  * Usage: ./build/lp_fault_test <model.gguf>
  */
@@ -78,6 +81,7 @@ struct worker {
     char *base;
     size_t fsize, n_pages;
     unsigned seed;
+    int n_random;   /* random page touches after the shared-chunk rounds */
     pthread_barrier_t *bar;
     unsigned long bad, touched;
 };
@@ -96,7 +100,7 @@ static void *worker_main(void *arg) {
         }
     }
     /* Then random pages, different per thread. */
-    for (int i = 0; i < 20000; i++) {
+    for (int i = 0; i < w->n_random; i++) {
         uint64_t off = (uint64_t)(rand_r(&w->seed) % w->n_pages) * LP_PAGE;
         w->bad += !page_ok(w->base, w->fsize, off, tmp);
         w->touched++;
@@ -111,7 +115,7 @@ int main(int argc, char **argv) {
     ref_fd = open(model, O_RDONLY);
     if (ref_fd < 0) { perror(model); return 2; }
     signal(SIGALRM, on_alarm);
-    alarm(120);
+    alarm(300);
 
     char *base;
     size_t fsize;
@@ -160,7 +164,7 @@ int main(int argc, char **argv) {
     struct worker w[THREADS];
     pthread_t th[THREADS];
     for (int i = 0; i < THREADS; i++) {
-        w[i] = (struct worker){ .base = base, .fsize = fsize, .n_pages = p->n_pages, .seed = 1000u + i, .bar = &bar };
+        w[i] = (struct worker){ .base = base, .fsize = fsize, .n_pages = p->n_pages, .seed = 1000u + i, .n_random = 20000, .bar = &bar };
         pthread_create(&th[i], NULL, worker_main, &w[i]);
     }
     unsigned long bad = 0, touched = 0;
@@ -208,6 +212,43 @@ int main(int argc, char **argv) {
     lp_close(p);
     t1 = now_sec();
     CHECK(t1 - t0 < 0.2, "lp_close after activity: %.1f ms", (t1 - t0) * 1e3);
+
+    /* 6. Memory budget (#17): 64 MiB = 16 chunks. Scan the whole file twice,
+     *    then 4 threads at random. Contents must stay right, the pager must
+     *    never go over budget, and its resident count must match mincore. */
+    lp_config_t bcfg = { .budget = 64u << 20 };
+    void *bb;
+    p = lp_open(model, NULL, 0, &bcfg, &bb, &fsize);
+    if (!p) { printf("[fail] lp_open with a budget: %s\n", strerror(errno)); return 1; }
+    base = bb;
+    int scan_ok = 1;
+    for (int pass = 0; pass < 2; pass++)
+        for (uint64_t off = 0; off < p->len; off += 37 * LP_PAGE) scan_ok &= page_ok(base, fsize, off, tmp);
+    for (int i = 0; i < THREADS; i++) {
+        w[i] = (struct worker){ .base = base, .fsize = fsize, .n_pages = p->n_pages, .seed = 2000u + i, .n_random = 300, .bar = &bar };
+        pthread_create(&th[i], NULL, worker_main, &w[i]);
+    }
+    bad = 0;
+    for (int i = 0; i < THREADS; i++) {
+        pthread_join(th[i], NULL);
+        bad += w[i].bad;
+    }
+    lp_handler_stop(p);   /* quiesce, so the counts below are stable */
+    lp_get_stats(p, &st);
+    unsigned char *vec = malloc(p->n_pages);
+    mincore(base, p->len, vec);
+    size_t really = 0;
+    for (size_t i = 0; i < p->n_pages; i++) really += vec[i] & 1;
+    free(vec);
+    size_t counted = atomic_load(&p->resident_pages);
+    CHECK(scan_ok && bad == 0, "64 MiB budget: 2 full scans and %d threads at random, every page read matches the file",
+          THREADS);
+    CHECK(st.peak_resident <= bcfg.budget && st.evictions > 0,
+          "never over budget: peak %.1f MiB of %.0f MiB, %llu chunks evicted",
+          st.peak_resident / 1048576.0, bcfg.budget / 1048576.0, (unsigned long long)st.evictions);
+    CHECK(counted == really, "resident count matches mincore: %zu pages counted, %zu really resident",
+          counted, really);
+    lp_close(p);
 
     free(tmp);
     close(ref_fd);

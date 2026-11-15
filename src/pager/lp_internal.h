@@ -37,13 +37,23 @@ struct lp_pager {
     int handler_running;
     void *fill_buf;          /* io_chunk bytes, O_DIRECT-aligned, used only by the handler */
 
+    /* Memory budget (#17). Evicts whole chunks, oldest fill first (FIFO).
+     * That's correct but not smart: #20 replaces it with layer-aware eviction. */
+    size_t budget_pages;               /* 0 = no limit */
+    atomic_size_t resident_pages;      /* pages we filled that are still there */
+    atomic_size_t gone_pages;          /* pages lp_unmap gave back */
+    uint32_t *fifo;                    /* chunk indices in fill order (ring buffer) */
+    uint8_t *in_fifo;                  /* per chunk: queued in fifo */
+    size_t n_chunks, fifo_head, fifo_len;
+
     /* Counters for lp_get_stats */
     atomic_uint_fast64_t faults;         /* fault messages handled */
     atomic_uint_fast64_t bytes_read;     /* bytes read from the file */
     atomic_uint_fast64_t bytes_filled;   /* bytes installed with UFFDIO_COPY */
     atomic_uint_fast64_t stall_ns;       /* per fault: message read -> its chunk filled */
     atomic_uint_fast64_t prefetch_hits;  /* #19 */
-    atomic_uint_fast64_t evictions;      /* #20 */
+    atomic_uint_fast64_t evictions;      /* chunks evicted to stay under the budget */
+    atomic_uint_fast64_t peak_resident;  /* most bytes resident at once */
 };
 
 /* Fill the pages of [off, end) that aren't present or gone, plus the page at
@@ -51,6 +61,11 @@ struct lp_pager {
  * and inside the region. Uses p->fill_buf, so only the handler thread may
  * call it. Returns 0, or -errno for an error the pager can't recover from. */
 int lp_fill(lp_pager_t *p, uint64_t off, uint64_t end, uint64_t must);
+
+/* Evict whole chunks, oldest fill first, until `need` more pages fit in the
+ * budget (or nothing is left to evict). The chunk at `keep` is never evicted.
+ * Handler thread only. */
+void lp_make_room(lp_pager_t *p, size_t need, size_t keep);
 
 /* Start / stop the fault handler thread (lp_fault.c). stop is safe to call
  * when start never ran or failed part way. */
