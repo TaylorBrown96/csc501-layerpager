@@ -11,6 +11,8 @@ Living document. Update as decisions are made; link the issue that made each one
 - [x] O_DIRECT alignment: reads are rounded out to whole 4 KiB pages; the
       pager always reads whole pages, which is the fast path (#16, `lp_io.c`)
 - [ ] Prefetch depth (1 vs 2) as a function of the memory limit
+- [x] Baseline 2 `WILLNEED`: the whole file once, not per layer (#8, see
+      "Baseline 2" below)
 
 ## Layer map (#5)
 `scripts/analysis/gguf_layers.py --csv` writes one row per extent (a run of
@@ -370,3 +372,54 @@ settled in #14):
 LD_PRELOAD=$PWD/build/liblayerpager.so LP_MODEL=models/<model>.gguf LP_MAP=results/layer_map_<model>.csv \
   third_party/llama.cpp/build/bin/llama-completion <baseline 1 arguments>
 ```
+
+## Baseline 2: mmap + madvise (#8)
+**Decision: `MADV_SEQUENTIAL` plus `MADV_WILLNEED` on the whole file once,
+right after llama.cpp maps it.** No per-layer `WILLNEED`. The shim is
+`build/libmadvise_shim.so` (`src/tools/madvise_shim.c`), an `LD_PRELOAD` shim
+like LayerPager's, so llama.cpp is not changed and the hints can be turned on
+and off with an environment variable (`MA_MODEL` unset = plain mmap).
+
+llama.cpp already does a whole-file `POSIX_MADV_WILLNEED` and `MAP_POPULATE`
+at load ("Hooking into llama.cpp" above), and the shim leaves those calls
+alone. What the shim adds is `MADV_SEQUENTIAL` on the mapping: bigger
+readahead on each fault, and the kernel doesn't count these pages as recently
+used when it reclaims, so weights the model has finished with go first.
+
+**Per layer, the other option.** To give `WILLNEED` the same knowledge of the
+current layer as the pager, the shim has a `layer` mode
+(`MA_WILLNEED=layer`). It uses the same units and tripwire pages as "Layer
+tracking" above, but without userfaultfd: a tripwire is armed with
+`mprotect(PROT_NONE)`, its first read raises `SIGSEGV`, and the handler makes
+the page readable again and wakes a helper thread. The helper re-arms the
+other tripwires and calls `MADV_WILLNEED` on every extent of the next
+`MA_DEPTH` units. It is exact: about 1,220 unit entries per run (33 passes x
+37 units), and the output is byte-identical to plain mmap.
+
+**Measured** (`results/madvise_modes.csv`): cold cache, baseline 1 command,
+through `run_limited.sh`. Medians of 3 runs for `seq` and `layer1` at 25% and
+75%, single runs otherwise. Every run's output was identical to plain mmap,
+with no OOM kill.
+
+| cap | plain mmap | `seq` only | `seq` + `file` | `seq` + `layer`, depth 1 | depth 2 |
+|---|---|---|---|---|---|
+| 25% | 0.55 tok/s | 0.82 | 0.82 | 0.67 | 0.66 |
+| 50% | 0.58 | 0.97 | 0.95 | 0.93 | 0.93 |
+| 75% | 0.59 | 0.91 | 0.88 | 0.92 | 0.90 |
+
+- **`MADV_SEQUENTIAL` is the whole gain.** It is 1.5-1.7x faster than plain
+  mmap and reads 19-32% less from disk (42-50 GiB vs 60-61 GiB per run).
+- **Whole-file `WILLNEED` adds nothing** beyond what llama.cpp already does,
+  as expected. It's on by default anyway, so the config states both hints.
+- **Per-layer `WILLNEED` never helps.** At 25% it is about 18% slower than
+  `seq` alone, with 455k vs 383k major faults and about 10 GiB more read: the
+  next layer, read early, is evicted before the model gets to it. At 50% and
+  75% it is within noise. Depth 2 is no better than depth 1.
+- **Per-layer mode also goes slightly over the cap.** Its cgroup
+  `memory.peak` was 1-2 pages (up to 4.9 KiB) above `memory.max` in 9 of 10
+  runs. The other modes stayed under in every run. That's too small to matter
+  for memory use, but `run_limited.sh` reports `within_limit: no`, and the
+  baseline should have no asterisks.
+
+So the `madvise` config is the shim with its defaults (`seq` + `file`). The
+`layer` mode stays in the code so the comparison can be rerun.
