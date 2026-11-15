@@ -161,3 +161,57 @@ limited by the disk. The real limits will be the pager's own costs:
 With a single loader thread at 1 MiB (2.8 GB/s), the bound at 50% drops to
 about 2.9 tok/s, so the number of loader threads and the chunk size matter
 (#21).
+
+## Kernel-side fault handling (#22)
+
+**How:** `scripts/analysis/trace_faults.sh <mmap|layerpager> <cap>` runs
+baseline 1's command once (cold cache, under `run_limited.sh`) while
+`scripts/analysis/fault_latency.bt` traces the kernel. The layerpager config
+uses the #21 settings. It needs no custom kernel: bpftrace's `fentry`/`fexit`
+probes work on the stock 6.8.0-54-generic kernel through its BTF, so we never
+left that kernel. The reports are `results/fault_trace_<config>_<cap>.txt`.
+
+**What's measured:**
+- **llama.cpp's threads:** every page fault, timed from the first
+  `handle_mm_fault` call to the one that finishes it. A fault that waits
+  returns `VM_FAULT_RETRY` and runs again; that retry is added to the same
+  fault.
+- **LayerPager's threads:** the kernel half of `UFFDIO_COPY`
+  (`mfill_atomic_copy`).
+
+Results (32 tokens per run; fault time is summed over llama.cpp's threads, so
+it can exceed wall time):
+
+| cap | config | tok/s (traced) | faults on weights | average per fault | time in faults | `UFFDIO_COPY` in kernel |
+|---|---|---|---|---|---|---|
+| 25% | mmap | 0.46 | 1,729,281 | 373 us major, 109 us minor | 247.2 s | - |
+| 25% | layerpager | 1.04 | 6,499 | 1.67 ms | 10.8 s | 2.61 us/page |
+| 50% | mmap | 0.47 | 1,727,694 | 355 us major, 105 us minor | 234.9 s | - |
+| 50% | layerpager | 1.62 | 3,987 | 1.75 ms | 7.0 s | 2.55 us/page |
+| 75% | mmap | 0.46 | 1,702,629 | 387 us major, 111 us minor | 250.1 s | - |
+| 75% | layerpager | 2.27 | 1,491 | 2.22 ms | 3.3 s | 2.25 us/page |
+
+What it shows:
+- **mmap takes ~1.7M faults at every cap.** It re-reads nearly the whole model
+  every token (#4), which is why 25/50/75% look the same. 216k-224k of the
+  faults are major (the page isn't in the cache, so the fault starts the read).
+  The other ~1.5M are counted as minor, yet still average about 105-111 us:
+  the page was already being read in by readahead that another fault started,
+  and the fault waited for that I/O. Those waits add up to 1.9-2.1x the time of
+  the major faults.
+- **LayerPager takes 266-1,142x fewer faults.** Each one takes longer (1.7-2.2
+  ms), because it waits for a 4 MiB chunk or for a prefetch already in flight.
+  1,221 of them are the tripwires (37 per pass, #18).
+- **Time llama.cpp's threads spend in the fault path drops 23-76x** (247 -> 11 s,
+  235 -> 7 s, 250 -> 3 s). That's the speedup's source: the work moved to the
+  prefetch threads, which run while llama.cpp computes.
+- **`UFFDIO_COPY` costs 2.25-2.61 us per page in the kernel.** That matches the
+  1.9 us/page timed from user space in #15, and it's why prefetch needs
+  several threads.
+- **Tracing slows mmap a lot more than LayerPager.** mmap ran at 0.46-0.47
+  tok/s under tracing, against ~0.6 untraced in #4, because it pays the probe
+  cost on 1.7M faults. LayerPager was within its usual range. Use these runs
+  for fault counts and times, and the untraced matrix (#23) for speed.
+- The handful of other file faults in the layerpager runs (~550 per run) are
+  llama.cpp's own executable and libraries loading after the cache drop, not
+  the model. Those runs read the model only through O_DIRECT.

@@ -1,0 +1,64 @@
+# fault_trace: config=layerpager cap=75% kernel=6.8.0-54-generic date=2026-11-15T07:48Z
+# command: /mnt/ncsudrive/t/tjbrown8/CSC501/csc501-layerpager/scripts/bench/run_limited.sh 75% env LD_PRELOAD=/mnt/ncsudrive/t/tjbrown8/CSC501/csc501-layerpager/build/liblayerpager.so LP_MODEL=/mnt/ncsudrive/t/tjbrown8/CSC501/csc501-layerpager/models/qwen2.5-3b-instruct-q4_k_m.gguf LP_BUDGET=1375M LP_PREFETCH_DEPTH=2 LP_IO_THREADS=3 LP_IO_CHUNK=4M /mnt/ncsudrive/t/tjbrown8/CSC501/csc501-layerpager/third_party/llama.cpp/build/bin/llama-completion -m /mnt/ncsudrive/t/tjbrown8/CSC501/csc501-layerpager/models/qwen2.5-3b-instruct-q4_k_m.gguf -p The operating system kernel is responsible for -n 32 --ignore-eos -t 4 -s 42 -c 512 -no-cnv --no-repack --load-mode mmap
+# prompt eval time =     736.33 ms /     7 tokens (  105.19 ms per token,     9.51 tokens per second)
+# eval time =   13651.57 ms /    31 runs   (  440.37 ms per token,     2.27 tokens per second)
+# layerpager: resident set: output + 21 of 36 layers pinned (1163.6 MiB), the rest streamed
+# layerpager: faults=1472 read=23413.3 MiB (prefetch 23361.2 MiB) late=38 stall=2958.2 ms evictions=495 peak_resident=1304.7 MiB passes=33 layer_entries=1221
+# limit_bytes: 1578699576
+# exit_code: 0
+# oom_kill: 0
+# peak_mib: 1419
+# within_limit: yes
+
+== model threads: page faults (retries folded in), ns
+@fault[anon other]: count 23319, average 3165, total 73825006
+@fault[file minor]: count 463, average 25457, total 11786828
+@fault[file major]: count 85, average 245172, total 20839639
+@fault[uffd]: count 1491, average 2221205, total 3311817410
+
+== model threads: handle_mm_fault calls that returned VM_FAULT_RETRY
+@retries[calls returning VM_FAULT_RETRY]: 1658
+
+== model threads: time waiting for the pager inside handle_userfault, ns
+@wait_for_pager: count 1491, average 2211737, total 3297700128
+
+== LayerPager threads: mfill_atomic_copy (UFFDIO_COPY in the kernel), ns per call
+@uffdio_copy[lp-fault]: count 1312, average 37069, total 48634665
+@uffdio_copy[lp-prefetch]: count 6190, average 2171768, total 13443245370
+
+== LayerPager threads: bytes installed by UFFDIO_COPY
+@uffdio_copy_bytes[lp-fault]: 54497280
+@uffdio_copy_bytes[lp-prefetch]: 24496017408
+
+== histograms, us
+@file_major_us: 
+[64, 128)             11 |@@@@@@@@                                            |
+[128, 256)            67 |@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@|
+[256, 512)             5 |@@@                                                 |
+[512, 1K)              0 |                                                    |
+[1K, 2K)               1 |                                                    |
+[2K, 4K)               0 |                                                    |
+[4K, 8K)               1 |                                                    |
+
+@uffd_us: 
+[32, 64)               2 |                                                    |
+[64, 128)             22 |@@                                                  |
+[128, 256)           293 |@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@                |
+[256, 512)           316 |@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@             |
+[512, 1K)            159 |@@@@@@@@@@@@@@@@@@@                                 |
+[1K, 2K)              46 |@@@@@                                               |
+[2K, 4K)             236 |@@@@@@@@@@@@@@@@@@@@@@@@@@@@@                       |
+[4K, 8K)             415 |@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@|
+[8K, 16K)              1 |                                                    |
+
+@wait_for_pager_us: 
+[32, 64)               2 |                                                    |
+[64, 128)             28 |@@@                                                 |
+[128, 256)           308 |@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@             |
+[256, 512)           309 |@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@             |
+[512, 1K)            145 |@@@@@@@@@@@@@@@@@@                                  |
+[1K, 2K)              46 |@@@@@                                               |
+[2K, 4K)             242 |@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@                      |
+[4K, 8K)             410 |@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@|
+[8K, 16K)              1 |                                                    |
+
