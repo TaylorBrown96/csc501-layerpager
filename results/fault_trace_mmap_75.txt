@@ -1,0 +1,38 @@
+# fault_trace: config=mmap cap=75% kernel=6.8.0-54-generic date=2026-11-15T07:47Z
+# command: /mnt/ncsudrive/t/tjbrown8/CSC501/csc501-layerpager/scripts/bench/run_limited.sh 75% /mnt/ncsudrive/t/tjbrown8/CSC501/csc501-layerpager/third_party/llama.cpp/build/bin/llama-completion -m /mnt/ncsudrive/t/tjbrown8/CSC501/csc501-layerpager/models/qwen2.5-3b-instruct-q4_k_m.gguf -p The operating system kernel is responsible for -n 32 --ignore-eos -t 4 -s 42 -c 512 -no-cnv --no-repack --load-mode mmap
+# prompt eval time =    2327.20 ms /     7 tokens (  332.46 ms per token,     3.01 tokens per second)
+# eval time =   67992.41 ms /    31 runs   ( 2193.30 ms per token,     0.46 tokens per second)
+# limit_bytes: 1578699576
+# exit_code: 0
+# oom_kill: 0
+# peak_mib: 1505
+# within_limit: yes
+
+== model threads: page faults (retries folded in), ns
+@fault[anon other]: count 22916, average 3872, total 88742704
+@fault[file minor]: count 1481217, average 110972, total 164374320480
+@fault[file major]: count 221412, average 387278, total 85748208455
+
+== model threads: handle_mm_fault calls that returned VM_FAULT_RETRY
+@retries[calls returning VM_FAULT_RETRY]: 899425
+
+== model threads: time waiting for the pager inside handle_userfault, ns
+
+== LayerPager threads: mfill_atomic_copy (UFFDIO_COPY in the kernel), ns per call
+
+== LayerPager threads: bytes installed by UFFDIO_COPY
+
+== histograms, us
+@file_major_us: 
+[32, 64)              48 |                                                    |
+[64, 128)          29890 |@@@@@@@@@@@@@@@                                     |
+[128, 256)         99299 |@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@|
+[256, 512)         33121 |@@@@@@@@@@@@@@@@@                                   |
+[512, 1K)          43763 |@@@@@@@@@@@@@@@@@@@@@@                              |
+[1K, 2K)           15078 |@@@@@@@                                             |
+[2K, 4K)             203 |                                                    |
+[4K, 8K)               6 |                                                    |
+[8K, 16K)              1 |                                                    |
+[16K, 32K)             1 |                                                    |
+[32K, 64K)             2 |                                                    |
+
