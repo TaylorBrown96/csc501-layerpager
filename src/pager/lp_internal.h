@@ -20,9 +20,18 @@
 #define LP_PG_PRESENT 0x01   /* we filled this page (a hint: a fault on it always refills it) */
 #define LP_PG_TRIP 0x02      /* a tripwire page (#18): a fault on it means "the model entered that unit" */
 #define LP_PG_ARMED 0x04     /* armed tripwire: never fill it except on its own fault */
+#define LP_PG_PINNED 0x08    /* belongs to a pinned unit (#20): never evicted */
+#define LP_PG_SHARED 0x10    /* holds bytes of two units (#20): a fault on it fills just this page */
 #define LP_PG_GONE 0x80      /* llama.cpp unmapped this page (lp_unmap): never touch it again */
 
 #define LP_LOG_MAX 65536     /* layer entries kept in the log */
+
+/* page_unit values besides layer numbers and the output unit (#20) */
+#define LP_UNIT_MISC 254     /* token_embd and other non-layer tensors */
+#define LP_UNIT_NONE 255     /* the header: no tensor */
+
+/* A run of pages [first, end) that belongs to one unit (#20). */
+typedef struct { uint32_t unit; size_t first, end; } lp_extent_t;
 
 struct lp_pager {
     lp_io_t io;              /* O_DIRECT reader for the model file */
@@ -64,6 +73,18 @@ struct lp_pager {
     atomic_size_t log_len;
     atomic_uint_fast64_t layer_entries, passes;
 
+    /* Residency policy (#20). Active when there's a budget and tripwires.
+     * The output unit plus as many layers as fit stay resident (pinned).
+     * The other layers are streamed: filled on demand and evicted when the
+     * model moves on to the next unit. */
+    int policy;                        /* 1 = layer-aware residency is on */
+    uint8_t *page_unit;                /* per page: the unit of the first tensor on it */
+    lp_extent_t *ext;                  /* every unit's page runs, in file order */
+    size_t n_ext;
+    uint8_t *unit_pinned;              /* per unit */
+    uint64_t pinned_bytes;
+    int n_pinned_layers;
+
     /* Counters for lp_get_stats */
     atomic_uint_fast64_t faults;         /* fault messages handled */
     atomic_uint_fast64_t bytes_read;     /* bytes read from the file */
@@ -74,16 +95,25 @@ struct lp_pager {
     atomic_uint_fast64_t peak_resident;  /* most bytes resident at once */
 };
 
-/* Fill the pages of [off, end) that aren't present or gone, plus the page at
- * `must` (always filled, whatever page_state says). Offsets are page-aligned
- * and inside the region. Uses p->fill_buf, so only the handler thread may
- * call it. Returns 0, or -errno for an error the pager can't recover from. */
-int lp_fill(lp_pager_t *p, uint64_t off, uint64_t end, uint64_t must);
+/* Fill the pages of [off, end) that aren't present, gone or armed
+ * tripwires, plus the page at `must` (always filled, whatever page_state
+ * says). If unit >= 0, pages of other units are skipped too, unless pinned
+ * (#20). Offsets are page-aligned and inside the region. Uses p->fill_buf, so
+ * only the handler thread may call it. Returns 0, or -errno for an error the
+ * pager can't recover from. */
+int lp_fill(lp_pager_t *p, uint64_t off, uint64_t end, uint64_t must, int unit);
 
 /* Evict whole chunks, oldest fill first, until `need` more pages fit in the
  * budget (or nothing is left to evict). The chunk at `keep` is never evicted.
  * Handler thread only. */
 void lp_make_room(lp_pager_t *p, size_t need, size_t keep);
+
+/* Residency policy (lp_policy.c, #20). init builds page_unit and the extents
+ * and, with a budget and tripwires, chooses the pinned set and marks its
+ * pages PINNED. evict_unit drops a streamed unit's pages (handler thread only)
+ * and returns how many it freed. */
+int lp_policy_init(lp_pager_t *p);
+size_t lp_evict_unit(lp_pager_t *p, int unit);
 
 /* Start / stop the fault handler thread (lp_fault.c). stop is safe to call
  * when start never ran or failed part way. */

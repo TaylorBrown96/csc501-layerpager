@@ -103,21 +103,26 @@ static int install(lp_pager_t *p, uint64_t off, uint64_t len, const char *src) {
     return 0;
 }
 
-int lp_fill(lp_pager_t *p, uint64_t off, uint64_t end, uint64_t must) {
+/* Should a fill for the fault at `must` (in `unit`, or -1 for any) install
+ * the page at off? The faulting page always; otherwise not if it's gone,
+ * already there or an armed tripwire (#18), nor if it belongs to another unit
+ * and isn't pinned (#20), so a streamed layer's fill stays inside that layer. */
+static int wants(const lp_pager_t *p, uint64_t off, uint64_t must, int unit) {
+    if (off == must) return 1;
+    uint8_t st = pg_get(p, off / LP_PAGE);
+    if (st & (LP_PG_GONE | LP_PG_PRESENT | LP_PG_ARMED)) return 0;
+    if (unit >= 0 && p->page_unit && p->page_unit[off / LP_PAGE] != unit && !(st & LP_PG_PINNED)) return 0;
+    return 1;
+}
+
+int lp_fill(lp_pager_t *p, uint64_t off, uint64_t end, uint64_t must, int unit) {
     while (off < end) {
-        uint8_t st = pg_get(p, off / LP_PAGE);
-        /* Skip pages that are gone, already there, or armed tripwires (#18),
-         * except the faulting page itself. */
-        if ((st & LP_PG_GONE) || ((st & (LP_PG_PRESENT | LP_PG_ARMED)) && off != must)) {
+        if (!wants(p, off, must, unit)) {
             off += LP_PAGE;
             continue;
         }
         uint64_t run = off + LP_PAGE;   /* extend over pages that also need filling */
-        while (run < end) {
-            uint8_t s = pg_get(p, run / LP_PAGE);
-            if ((s & LP_PG_GONE) || ((s & (LP_PG_PRESENT | LP_PG_ARMED)) && run != must)) break;
-            run += LP_PAGE;
-        }
+        while (run < end && wants(p, run, must, unit)) run += LP_PAGE;
         int rc = lp_io_read(&p->io, off, run - off, p->fill_buf, NULL, 0);
         if (rc) return rc;
         if (off < p->io.size) atomic_fetch_add(&p->bytes_read, (run < p->io.size ? run : p->io.size) - off);
@@ -152,10 +157,10 @@ static void evict_chunk(lp_pager_t *p, size_t c) {
     uint64_t lo = (uint64_t)c * p->cfg.io_chunk, hi = lo + p->cfg.io_chunk;
     if (hi > p->len) hi = p->len;
     size_t freed = 0;
-    for (uint64_t off = lo; off < hi;) {
-        if (pg_get(p, off / LP_PAGE) & LP_PG_GONE) { off += LP_PAGE; continue; }
+    for (uint64_t off = lo; off < hi;) {   /* skip gone and pinned (#20) pages */
+        if (pg_get(p, off / LP_PAGE) & (LP_PG_GONE | LP_PG_PINNED)) { off += LP_PAGE; continue; }
         uint64_t run = off;
-        while (run < hi && !(pg_get(p, run / LP_PAGE) & LP_PG_GONE)) run += LP_PAGE;
+        while (run < hi && !(pg_get(p, run / LP_PAGE) & (LP_PG_GONE | LP_PG_PINNED))) run += LP_PAGE;
         syscall(SYS_madvise, p->base + off, run - off, MADV_DONTNEED);   /* ENOMEM if unmapped meanwhile: fine */
         for (uint64_t o = off; o < run; o += LP_PAGE)
             freed += (__atomic_fetch_and(&p->page_state[o / LP_PAGE], (uint8_t)~LP_PG_PRESENT, __ATOMIC_ACQ_REL) &
@@ -200,7 +205,10 @@ static void on_tripwire(lp_pager_t *p, uint64_t off) {
     if (u < 0) return;
     __atomic_fetch_and(&p->page_state[off / LP_PAGE], (uint8_t)~LP_PG_ARMED, __ATOMIC_ACQ_REL);   /* filled now */
     if (u == p->last_unit) return;   /* refault inside the same unit (e.g. evicted meanwhile): not an entry */
-    if (p->last_unit >= 0) arm_tripwire(p, p->last_unit);
+    if (p->last_unit >= 0) {
+        arm_tripwire(p, p->last_unit);
+        lp_evict_unit(p, p->last_unit);   /* streamed layers only (#20); no-op without a policy */
+    }
     p->last_unit = u;
     atomic_store(&p->cur_unit, u);
     atomic_fetch_add(&p->layer_entries, 1);
@@ -230,13 +238,24 @@ static void handle_fault(lp_pager_t *p, uintptr_t addr) {
         uint64_t start = off / chunk * chunk, end = start + chunk;
         if (end > p->len) end = p->len;
         size_t c = (size_t)(start / chunk);
+        int unit = -1;
+        if (p->policy) {
+            unit = p->page_unit[off / LP_PAGE];
+            /* Fill just this page for token_embd (a token reads one row), and
+             * for a page on the edge between two units: page_unit names only
+             * the first of them, and filling that unit's chunk while the
+             * model is in the other would load pages it won't use yet. */
+            if (unit >= p->n_units || (pg_get(p, off / LP_PAGE) & LP_PG_SHARED)) {
+                start = off;
+                end = off + LP_PAGE;
+            }
+        }
         if (p->budget_pages) {
             size_t need = 0;   /* pages this fill may add */
-            for (uint64_t o = start; o < end; o += LP_PAGE)
-                need += !(pg_get(p, o / LP_PAGE) & (LP_PG_PRESENT | LP_PG_GONE | LP_PG_ARMED)) || o == off;
+            for (uint64_t o = start; o < end; o += LP_PAGE) need += wants(p, o, off, unit);
             lp_make_room(p, need, c);
         }
-        int rc = lp_fill(p, start, end, off);
+        int rc = lp_fill(p, start, end, off, unit);
         if (rc) {
             fprintf(stderr, "layerpager: filling the page at offset %llu failed: %s\n",
                     (unsigned long long)off, strerror(-rc));

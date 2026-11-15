@@ -21,6 +21,7 @@
  */
 #define _GNU_SOURCE
 #include "lp_internal.h"
+#include "lp_sim.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -48,87 +49,14 @@ static void on_alarm(int sig) {
     _exit(1);
 }
 
-/* Weights of one qwen2 layer, in the order llama.cpp's graph uses them
- * (third_party/llama.cpp/src/models/qwen2.cpp). */
-static const char *layer_order[] = {
-    "attn_norm.weight", "attn_q.weight", "attn_q.bias", "attn_k.weight", "attn_k.bias",
-    "attn_v.weight", "attn_v.bias", "attn_output.weight", "ffn_norm.weight",
-    "ffn_up.weight", "ffn_gate.weight", "ffn_down.weight",
-};
-#define N_ORDER (sizeof layer_order / sizeof layer_order[0])
-
-/* ---- the simulated model ---- */
-
-struct sim {
-    lp_pager_t *p;
-    const char *base;
-    const lp_tensor_t **seq;   /* tensors in the order one pass reads them */
-    size_t n_seq;
-    const lp_tensor_t *embd;
-    pthread_barrier_t bar;
-    int n_threads;
-};
-
-/* Read every page of t that this thread owns (page index % n == k), plus the
- * tensor's first and last byte. */
-static void touch_tensor(const char *base, const lp_tensor_t *t, int k, int n) {
-    volatile char sink;
-    uint64_t first = t->off & ~(uint64_t)(LP_PAGE - 1);
-    size_t idx = 0;
-    for (uint64_t pg = first; pg < t->off + t->size; pg += LP_PAGE, idx++) {
-        if ((int)(idx % (size_t)n) != k) continue;
-        uint64_t at = pg < t->off ? t->off : pg;   /* stay inside the tensor */
-        sink = base[at];
-    }
-    if (k == 0) {
-        sink = base[t->off];
-        sink = base[t->off + t->size - 1];
-    }
-    (void)sink;
-}
-
-struct worker { struct sim *s; int k; };
-
-static void *sim_thread(void *arg) {
-    struct worker *w = arg;
-    struct sim *s = w->s;
-    for (int pass = 0; pass < PASSES; pass++) {
-        if (w->k == 0) {   /* get_rows: one row of token_embd, a different one each pass */
-            volatile char c = s->base[s->embd->off + (uint64_t)(pass * 7919 + 13) % s->embd->size];
-            (void)c;
-        }
-        pthread_barrier_wait(&s->bar);
-        for (size_t i = 0; i < s->n_seq; i++) {
-            touch_tensor(s->base, s->seq[i], w->k, s->n_threads);
-            pthread_barrier_wait(&s->bar);   /* ggml finishes one op before the next */
-        }
-    }
-    return NULL;
-}
-
+/* The simulated model lives in lp_sim.h (shared with lp_evict_test). */
 static void run_sim(lp_pager_t *p, const char *base, int n_threads) {
-    struct sim s = { .p = p, .base = base, .n_threads = n_threads };
-    s.seq = malloc(((size_t)p->n_layers * N_ORDER + 2) * sizeof *s.seq);
-    char name[96];
-    for (int L = 0; L < p->n_layers; L++)
-        for (size_t j = 0; j < N_ORDER; j++) {
-            snprintf(name, sizeof name, "blk.%d.%s", L, layer_order[j]);
-            const lp_tensor_t *t = lp_gguf_find(p->tensors, p->n_tensors, name);
-            if (t) s.seq[s.n_seq++] = t;
-        }
-    s.seq[s.n_seq++] = lp_gguf_find(p->tensors, p->n_tensors, "output_norm.weight");
-    s.seq[s.n_seq++] = lp_gguf_find(p->tensors, p->n_tensors, "output.weight");
-    s.embd = lp_gguf_find(p->tensors, p->n_tensors, "token_embd.weight");
-    pthread_barrier_init(&s.bar, NULL, (unsigned)n_threads);
-    pthread_t th[THREADS];
-    struct worker w[THREADS];
-    for (int k = 0; k < n_threads; k++) {
-        w[k] = (struct worker){ &s, k };
-        pthread_create(&th[k], NULL, sim_thread, &w[k]);
-    }
-    for (int k = 0; k < n_threads; k++) pthread_join(th[k], NULL);
-    pthread_barrier_destroy(&s.bar);
-    free(s.seq);
+    lp_sim_run(p, base, n_threads, 0, PASSES, -1);
+}
+
+static void touch_tensor(const char *base, const lp_tensor_t *t, int k, int n) {
+    struct lp_sim s = { .base = base, .verify_fd = -1 };
+    lp_sim_touch(&s, t, k, n);
 }
 
 /* Is the log exactly PASSES x (0 .. n_units-1), with times that never go back? */

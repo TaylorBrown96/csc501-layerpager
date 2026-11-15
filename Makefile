@@ -15,7 +15,7 @@ $(BUILD)/lp_io_test: src/tools/lp_io_test.c src/pager/lp_io.c src/pager/lp_io.h 
 	$(CC) $(CFLAGS) -Isrc/pager -o $@ src/tools/lp_io_test.c src/pager/lp_io.c $(LDFLAGS)
 
 # LayerPager library sources, and the white-box test for lp_open/lp_close (#14)
-PAGER_SRC := src/pager/layerpager.c src/pager/lp_fault.c src/pager/lp_gguf.c src/pager/lp_io.c
+PAGER_SRC := src/pager/layerpager.c src/pager/lp_fault.c src/pager/lp_gguf.c src/pager/lp_io.c src/pager/lp_policy.c
 PAGER_HDR := src/pager/layerpager.h src/pager/lp_internal.h src/pager/lp_gguf.h src/pager/lp_io.h
 all: $(BUILD)/lp_open_test
 $(BUILD)/lp_open_test: src/tools/lp_open_test.c $(PAGER_SRC) $(PAGER_HDR) | $(BUILD)
@@ -28,8 +28,13 @@ $(BUILD)/lp_fault_test: src/tools/lp_fault_test.c $(PAGER_SRC) $(PAGER_HDR) | $(
 
 # Layer tracking test (#18)
 all: $(BUILD)/lp_layer_test
-$(BUILD)/lp_layer_test: src/tools/lp_layer_test.c $(PAGER_SRC) $(PAGER_HDR) | $(BUILD)
+$(BUILD)/lp_layer_test: src/tools/lp_layer_test.c src/tools/lp_sim.h $(PAGER_SRC) $(PAGER_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc/pager -o $@ src/tools/lp_layer_test.c $(PAGER_SRC) $(LDFLAGS)
+
+# Residency policy test (#20)
+all: $(BUILD)/lp_evict_test
+$(BUILD)/lp_evict_test: src/tools/lp_evict_test.c src/tools/lp_sim.h $(PAGER_SRC) $(PAGER_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc/pager -o $@ src/tools/lp_evict_test.c $(PAGER_SRC) $(LDFLAGS)
 
 # The LD_PRELOAD shim: the pager plus mmap/munmap/madvise interposition (#17)
 all: $(BUILD)/liblayerpager.so
