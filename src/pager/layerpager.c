@@ -3,8 +3,8 @@
  *
  * lp_open builds the region that replaces llama.cpp's mmap of the model:
  * anonymous, read-only, the size of the file, registered with userfaultfd so
- * every first touch of a page comes to us. The fault handler (#15) fills pages
- * from the file with UFFDIO_COPY.
+ * every first touch of a page comes to us. It then starts the fault handler
+ * thread (lp_fault.c, #15), which fills pages from the file with UFFDIO_COPY.
  *
  * mmap/munmap/madvise are called as raw syscalls: once this library is loaded
  * with LD_PRELOAD as the shim that intercepts those functions (#17), calling
@@ -55,6 +55,7 @@ static int open_uffd(void) {
 }
 
 static void free_pager(lp_pager_t *p) {
+    lp_handler_stop(p);   /* before anything the handler uses goes away */
     if (p->base) raw_munmap(p->base, p->len);
     if (p->uffd >= 0) close(p->uffd);
     if (p->io.fd >= 0) lp_io_close(&p->io);
@@ -69,6 +70,7 @@ lp_pager_t *lp_open(const char *gguf_path, const lp_range_t *ranges, size_t n_ra
     if (!p) return NULL;
     p->uffd = -1;
     p->io.fd = -1;
+    p->stop_fd = -1;
     int err;
 
     if ((err = lp_io_open(&p->io, gguf_path)) != 0) goto fail_err;
@@ -86,6 +88,7 @@ lp_pager_t *lp_open(const char *gguf_path, const lp_range_t *ranges, size_t n_ra
     }
     if (cfg) p->cfg = *cfg;
     if (!p->cfg.io_chunk) p->cfg.io_chunk = LP_DEFAULT_IO_CHUNK;
+    if (p->cfg.io_chunk % LP_PAGE) { err = -EINVAL; goto fail_err; }
 
     if ((p->uffd = open_uffd()) < 0) goto fail;
     struct uffdio_api api = { .api = UFFD_API, .features = 0 };
@@ -107,6 +110,8 @@ lp_pager_t *lp_open(const char *gguf_path, const lp_range_t *ranges, size_t n_ra
     p->uffd_ioctls = reg.ioctls;
     if (!(reg.ioctls & ((uint64_t)1 << _UFFDIO_COPY))) { err = -ENOTSUP; goto fail_err; }
 
+    if ((err = lp_handler_start(p)) != 0) goto fail_err;
+
     *base_out = p->base;
     *len_out = (size_t)p->io.size;
     return p;
@@ -127,16 +132,18 @@ int lp_unmap(lp_pager_t *p, void *addr, size_t len) {
     if (hi > rhi) hi = rhi;
     if (lo >= hi) return 0;   /* not ours */
 
-    /* Mark first, then unmap: once the fault handler and prefetcher exist
-     * (#15, #19) they check this before filling a page. */
+    /* Mark first, then unmap, so the handler (and prefetcher, #19) stop
+     * choosing these pages. A fill already in flight just gets ENOENT from
+     * UFFDIO_COPY once the range is gone, and the handler skips it. */
     for (uintptr_t a = lo; a < hi; a += LP_PAGE)
-        p->page_state[(a - rlo) / LP_PAGE] |= LP_PG_GONE;
+        __atomic_fetch_or(&p->page_state[(a - rlo) / LP_PAGE], LP_PG_GONE, __ATOMIC_RELEASE);
     if (raw_munmap((void *)lo, hi - lo) == -1) return -errno;
     return 0;
 }
 
 void lp_close(lp_pager_t *p) {
     if (!p) return;
+    lp_handler_stop(p);
     /* Unmap only runs of pages llama.cpp hasn't already unmapped: an address
      * it gave back may belong to some other mapping by now. */
     size_t i = 0;
@@ -152,6 +159,10 @@ void lp_close(lp_pager_t *p) {
 }
 
 void lp_get_stats(const lp_pager_t *p, lp_stats_t *out) {
-    (void)p;
-    memset(out, 0, sizeof *out);   /* counters arrive with the fault handler (#15) */
+    lp_pager_t *q = (lp_pager_t *)p;   /* atomic loads need a non-const pointer */
+    out->faults = atomic_load(&q->faults);
+    out->prefetch_hits = atomic_load(&q->prefetch_hits);
+    out->bytes_read = atomic_load(&q->bytes_read);
+    out->evictions = atomic_load(&q->evictions);
+    out->stall_ns = atomic_load(&q->stall_ns);
 }

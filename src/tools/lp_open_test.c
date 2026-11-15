@@ -1,8 +1,9 @@
 /*
  * lp_open_test.c - white-box tests for lp_open / lp_unmap / lp_close (#14).
  *
- * The fault handler doesn't exist yet (#15), so this test plays its part by
- * hand where it needs one. It checks that:
+ * It stops the fault handler (#15) right after lp_open and plays its part by
+ * hand, so it tests the region itself. (build/lp_fault_test tests the
+ * handler.) It checks that:
  *   1. the region is the file's size, page-aligned, read-only and anonymous,
  *      and nothing in it is resident yet
  *   2. UFFDIO_COPY can fill the read-only region, and region offset == file offset
@@ -126,6 +127,9 @@ int main(int argc, char **argv) {
     size_t len;
     lp_pager_t *p = lp_open(model, r, 2, &cfg, &basev, &len);
     if (!p) { printf("[fail] lp_open: %s\n", strerror(errno)); return 1; }
+    /* This test answers faults by hand, so stop the fault handler (#15) that
+     * lp_open started. lp_close will call this again, which is fine. */
+    lp_handler_stop(p);
     uintptr_t base = (uintptr_t)basev;
     CHECK(len == (size_t)fsize, "lp_open: len_out = %zu = file size", len);
     CHECK(base % LP_PAGE == 0 && p->len % LP_PAGE == 0 && p->len >= len && p->len - len < LP_PAGE,
