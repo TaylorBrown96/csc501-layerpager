@@ -63,7 +63,10 @@ static double now_sec(void) {
 
 static lp_pager_t *open_pager(char **base, size_t *len) {
     void *b;
-    lp_pager_t *p = lp_open(model, NULL, 0, NULL, &b, len);
+    /* Tripwires off: this test checks chunk filling with exact fault counts;
+     * build/lp_layer_test tests the tripwires (#18). */
+    lp_config_t cfg = { .no_tripwires = 1 };
+    lp_pager_t *p = lp_open(model, NULL, 0, &cfg, &b, len);
     if (!p) { printf("[fail] lp_open: %s\n", strerror(errno)); exit(1); }
     *base = b;
     return p;
@@ -216,7 +219,7 @@ int main(int argc, char **argv) {
     /* 6. Memory budget (#17): 64 MiB = 16 chunks. Scan the whole file twice,
      *    then 4 threads at random. Contents must stay right, the pager must
      *    never go over budget, and its resident count must match mincore. */
-    lp_config_t bcfg = { .budget = 64u << 20 };
+    lp_config_t bcfg = { .budget = 64u << 20, .no_tripwires = 1 };
     void *bb;
     p = lp_open(model, NULL, 0, &bcfg, &bb, &fsize);
     if (!p) { printf("[fail] lp_open with a budget: %s\n", strerror(errno)); return 1; }
