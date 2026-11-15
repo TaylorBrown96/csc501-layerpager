@@ -1,0 +1,131 @@
+#!/usr/bin/env bpftrace
+/*
+ * fault_latency.bt - kernel-side page fault handling time, mmap vs. LayerPager (#22).
+ *
+ * Runs on the stock kernel (fentry/fexit need BTF, which Ubuntu ships). Start
+ * it as root before the run and stop it with SIGINT afterwards; see
+ * scripts/analysis/trace_faults.sh, which does both.
+ *
+ * Model threads (comm "llama-completio": the 15-character cut of
+ * llama-completion): every page fault, timed from the first call to
+ * handle_mm_fault to the call that finishes it. When a fault has to wait (for
+ * I/O with mmap, or for the pager with userfaultfd) the first call drops the
+ * mmap lock and returns VM_FAULT_RETRY, and the CPU calls handle_mm_fault
+ * again. Those calls are added together, so each sample is the time one fault
+ * really took. Faults are sorted into:
+ *   file major  file-backed, read from disk (VM_FAULT_MAJOR): mmap missing a weight
+ *   file minor  file-backed, page already in the page cache
+ *   uffd        went through handle_userfault: waited for LayerPager to fill it
+ *   anon other  anonymous memory that didn't wait for anyone (heap, KV cache, ...)
+ * The time inside handle_userfault (the wait for the pager) is also kept
+ * separately.
+ *
+ * LayerPager's threads ("lp-fault", "lp-prefetch"): mfill_atomic_copy, the
+ * kernel half of UFFDIO_COPY, with the bytes it installs.
+ *
+ * Tracing costs a little per fault, so tokens/s under tracing is a bit lower
+ * than without it.
+ */
+
+BEGIN
+{
+    printf("tracing page faults; stop with SIGINT\n");
+}
+
+fentry:handle_mm_fault
+/comm == "llama-completio"/
+{
+    @t0[tid] = nsecs;
+    if (@open[tid] == 0) {   /* a new fault, not the retry of one */
+        @open[tid] = 1;
+        @acc[tid] = 0;
+        @kind[tid] = 0;
+        @file[tid] = args->vma->vm_file != 0 ? 1 : 0;
+    }
+}
+
+fentry:handle_userfault
+/comm == "llama-completio"/
+{
+    @u0[tid] = nsecs;
+    @kind[tid] = @kind[tid] | 1;
+}
+
+fexit:handle_userfault
+/@u0[tid]/
+{
+    $w = (uint64)(nsecs - @u0[tid]);
+    @wait_for_pager = stats($w);
+    @wait_for_pager_us = hist($w / 1000);
+    delete(@u0[tid]);
+}
+
+fexit:handle_mm_fault
+/@t0[tid]/
+{
+    @acc[tid] = @acc[tid] + (int64)(nsecs - @t0[tid]);
+    delete(@t0[tid]);
+    if (retval & 0x4) {          /* VM_FAULT_MAJOR */
+        @kind[tid] = @kind[tid] | 2;
+    }
+    if (retval & 0x400) {        /* VM_FAULT_RETRY: the same fault comes back */
+        @retries["calls returning VM_FAULT_RETRY"] = count();
+    } else {
+        $d = (uint64)@acc[tid];
+        if (@kind[tid] & 1) {
+            @fault["uffd"] = stats($d);
+            @uffd_us = hist($d / 1000);
+        } else if (@file[tid]) {
+            if (@kind[tid] & 2) {
+                @fault["file major"] = stats($d);
+                @file_major_us = hist($d / 1000);
+            } else {
+                @fault["file minor"] = stats($d);
+            }
+        } else {
+            @fault["anon other"] = stats($d);
+        }
+        delete(@open[tid]);
+        delete(@acc[tid]);
+        delete(@kind[tid]);
+        delete(@file[tid]);
+    }
+}
+
+fentry:mfill_atomic_copy
+/comm == "lp-fault" || comm == "lp-prefetch"/
+{
+    @c0[tid] = nsecs;
+}
+
+fexit:mfill_atomic_copy
+/@c0[tid]/
+{
+    @uffdio_copy[comm] = stats(nsecs - @c0[tid]);
+    if (retval > 0) {
+        @uffdio_copy_bytes[comm] = sum(retval);
+    }
+    delete(@c0[tid]);
+}
+
+END
+{
+    printf("\n== model threads: page faults (retries folded in), ns\n");
+    print(@fault);
+    printf("\n== model threads: handle_mm_fault calls that returned VM_FAULT_RETRY\n");
+    print(@retries);
+    printf("\n== model threads: time waiting for the pager inside handle_userfault, ns\n");
+    print(@wait_for_pager);
+    printf("\n== LayerPager threads: mfill_atomic_copy (UFFDIO_COPY in the kernel), ns per call\n");
+    print(@uffdio_copy);
+    printf("\n== LayerPager threads: bytes installed by UFFDIO_COPY\n");
+    print(@uffdio_copy_bytes);
+    printf("\n== histograms, us\n");
+    print(@file_major_us);
+    print(@uffd_us);
+    print(@wait_for_pager_us);
+    /* bpftrace 0.20 prints every map again at exit; cleared maps print as blank lines */
+    clear(@t0); clear(@open); clear(@acc); clear(@kind); clear(@file); clear(@u0); clear(@c0);
+    clear(@fault); clear(@retries); clear(@wait_for_pager); clear(@uffdio_copy); clear(@uffdio_copy_bytes);
+    clear(@file_major_us); clear(@uffd_us); clear(@wait_for_pager_us);
+}
