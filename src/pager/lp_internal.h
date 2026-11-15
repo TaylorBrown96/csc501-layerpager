@@ -22,6 +22,7 @@
 #define LP_PG_ARMED 0x04     /* armed tripwire: never fill it except on its own fault */
 #define LP_PG_PINNED 0x08    /* belongs to a pinned unit (#20): never evicted */
 #define LP_PG_SHARED 0x10    /* holds bytes of two units (#20): a fault on it fills just this page */
+#define LP_PG_INFLIGHT 0x20  /* a prefetch worker claimed it and is reading it (#19) */
 #define LP_PG_GONE 0x80      /* llama.cpp unmapped this page (lp_unmap): never touch it again */
 
 #define LP_LOG_MAX 65536     /* layer entries kept in the log */
@@ -32,6 +33,10 @@
 
 /* A run of pages [first, end) that belongs to one unit (#20). */
 typedef struct { uint32_t unit; size_t first, end; } lp_extent_t;
+
+/* A prefetch job (#19): pages [first, end) of `unit`, queued when the model
+ * was `dist0` units before it. need = pages that were missing then. */
+typedef struct { int unit, dist0; size_t first, end, need; } lp_job_t;
 
 struct lp_pager {
     lp_io_t io;              /* O_DIRECT reader for the model file */
@@ -85,12 +90,25 @@ struct lp_pager {
     uint64_t pinned_bytes;
     int n_pinned_layers;
 
+    /* Prefetch (#19): worker threads fill the units ahead of the model. */
+    int prefetch_inited;
+    int n_workers;                     /* worker threads running */
+    pthread_t *workers;
+    void **worker_buf;                 /* io_chunk bytes each, O_DIRECT-aligned */
+    pthread_mutex_t q_lock;
+    pthread_cond_t q_cond;
+    int q_stop;
+    lp_job_t *jobs;                    /* ring buffer */
+    size_t q_cap, q_head, q_len;
+    atomic_int *unit_jobs;             /* per unit: jobs queued or running */
+    atomic_size_t queued_pages;        /* pages queued and not yet filled or skipped */
+    atomic_uint_fast64_t prefetch_bytes, prefetch_pages, late_faults;
+
     /* Counters for lp_get_stats */
     atomic_uint_fast64_t faults;         /* fault messages handled */
     atomic_uint_fast64_t bytes_read;     /* bytes read from the file */
     atomic_uint_fast64_t bytes_filled;   /* bytes installed with UFFDIO_COPY */
     atomic_uint_fast64_t stall_ns;       /* per fault: message read -> its chunk filled */
-    atomic_uint_fast64_t prefetch_hits;  /* #19 */
     atomic_uint_fast64_t evictions;      /* chunks evicted to stay under the budget */
     atomic_uint_fast64_t peak_resident;  /* most bytes resident at once */
 };
@@ -114,6 +132,24 @@ void lp_make_room(lp_pager_t *p, size_t need, size_t keep);
  * and returns how many it freed. */
 int lp_policy_init(lp_pager_t *p);
 size_t lp_evict_unit(lp_pager_t *p, int unit);
+
+/* UFFDIO_COPY [off, off + len) from src: skips pages already there (and
+ * wakes them) and a range llama.cpp unmapped meanwhile. Adds the number of
+ * pages it newly installed to *added (if not NULL). Returns 0 or -errno. */
+int lp_install(lp_pager_t *p, uint64_t off, uint64_t len, const char *src, size_t *added);
+
+/* Claim page pg for a fill by setting INFLIGHT (#19). Fails if someone else
+ * holds it, or it needs no filling (present, gone, an armed tripwire).
+ * release clears INFLIGHT on [first, end), except on page `skip`. */
+int lp_claim(lp_pager_t *p, size_t pg);
+void lp_release(lp_pager_t *p, size_t first, size_t end, size_t skip);
+
+/* Prefetch (lp_prefetch.c, #19). plan runs on the handler thread when the
+ * model enters unit u, and queues the units ahead. stop is safe to call when
+ * start never ran or failed part way. */
+int lp_prefetch_start(lp_pager_t *p);
+void lp_prefetch_stop(lp_pager_t *p);
+void lp_prefetch_plan(lp_pager_t *p, int u);
 
 /* Start / stop the fault handler thread (lp_fault.c). stop is safe to call
  * when start never ran or failed part way. */
