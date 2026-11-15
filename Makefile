@@ -9,6 +9,11 @@ all: $(BUILD)/uffd_check
 $(BUILD):
 	mkdir -p $(BUILD)
 
+# O_DIRECT reader test (#16)
+all: $(BUILD)/lp_io_test
+$(BUILD)/lp_io_test: src/tools/lp_io_test.c src/pager/lp_io.c src/pager/lp_io.h | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc/pager -o $@ src/tools/lp_io_test.c src/pager/lp_io.c $(LDFLAGS)
+
 $(BUILD)/uffd_check: src/tools/uffd_check.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 

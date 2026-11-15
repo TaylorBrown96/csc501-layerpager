@@ -22,6 +22,12 @@ typedef struct {
     int    io_threads;       /* background loader threads */
 } lp_config_t;
 
+/* Default io_chunk (#16), from the fio numbers in docs/experiment-plan.md (#12):
+ * one thread reads about 7.1 GB/s with 4 MiB O_DIRECT reads but only 2.8 GB/s
+ * with 1 MiB, and needing fewer loader threads leaves more of the 4 vCPUs to
+ * llama.cpp. Must be a multiple of the page size. #21 tunes it per limit. */
+#define LP_DEFAULT_IO_CHUNK (4u << 20)
+
 typedef struct lp_pager lp_pager_t;
 
 /* Open the model file, build the region, register it with userfaultfd,
