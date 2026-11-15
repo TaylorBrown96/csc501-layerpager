@@ -160,7 +160,7 @@ needed.
   still cold on the first pass, which don't count toward the depth. A unit is
   queued only while it fits in the budget (that's "i+2 only if it fits"), only
   once at a time, and as `io_chunk`-sized jobs.
-- **Workers** (`io_threads`, default 2) take jobs in order and read and install
+- **Workers** (`io_threads`, default 3, see Tuning) take jobs in order and read and install
   pages like the fault handler does. Several are needed because
   `UFFDIO_COPY` caps one thread at about 1.6 GB/s (#15).
 - **No double fills.** Every fill, by a worker or by the handler, first claims
@@ -242,6 +242,63 @@ yes. At 50% that's already 1.4-1.6x mmap without prefetch (FIFO in #17 got
 0.57). The limit is now the single fill thread (about 1.6 GB/s, #15). The
 reserve for a second streamed layer is room that prefetch (#19) will use: at
 25% the pager peaked at 291 MiB of its 400 MiB.
+
+### Tuning (#21)
+**Method.** `scripts/bench/tune_pager.sh` runs baseline 1's command on
+LayerPager, cold cache, under each cap, with `LP_BUDGET` = cap - 125 MiB. Each
+run checks that the output matches plain mmap. The main sweep was depth
+{1, 2} x chunk {1M, 2M, 4M, 8M} x caps with 2 threads, plus threads {1, 3},
+2 runs each (`results/tune_pager.csv`). `-c` then reran the finalists,
+3 threads and 4M chunks at depth {1, 2}, 3 runs each
+(`results/tune_pager_confirm.csv`). All 78 runs had identical output, no OOM
+kill, and stayed within their cap.
+
+**Main sweep, 2 threads** (median tok/s of 2 runs):
+
+| chunk | 25% d1 | 25% d2 | 50% d1 | 50% d2 | 75% d1 | 75% d2 |
+|---|---|---|---|---|---|---|
+| 1M | 0.96 | 0.89 | 1.23 | 1.20 | 1.78 | 1.96 |
+| 2M | 1.02 | 0.95 | 1.40 | 1.44 | 1.93 | 2.06 |
+| 4M | 1.04 | 1.02 | 1.48 | 1.33 | 1.83 | 1.96 |
+| 8M | 1.11 | 1.12 | 1.43 | 1.36 | 2.04 | 1.98 |
+
+**Threads, depth and headroom at 4M** (median tok/s, number of runs in
+brackets; headroom is the cap minus the highest cgroup peak):
+
+| cap | 1 thread, d2 | 2 threads, d2 | 3 threads, d1 | 3 threads, d2 | headroom d1 / d2 (3 threads) |
+|---|---|---|---|---|---|
+| 25% | 0.83 (2) | 1.02 (2) | **1.12** (3) | 1.12 (5) | 47 / 12 MiB |
+| 50% | 1.10 (2) | 1.33 (2) | **1.56** (3) | 1.55 (5) | 96 / 49 MiB |
+| 75% | 1.62 (2) | 1.96 (2) | 2.05 (3) | **2.24** (5) | 131 / 84 MiB |
+
+Runs of the same setting differ by up to about +/-0.25 tok/s on this VM (#12),
+so only differences bigger than that count. What does count:
+- **Threads: 3.** One thread can't keep up: tens of thousands of late faults,
+  and the slowest at every cap. Three beat two by 10-17% at every cap. At 25%
+  and 50%, even the slowest 3-thread run beat the fastest 2-thread run. Late
+  faults drop 4x or more (median 5296 -> 1219, 1592 -> 215, 566 -> 0).
+  Three prefetch threads plus the handler share
+  the 4 vCPUs with llama.cpp's 4 threads and still come out ahead, because
+  `UFFDIO_COPY` time (#15) is the bottleneck. The default is now 3.
+- **Chunk: 4M.** 1M is the worst at almost every cap (more late faults, less
+  prefetched). 2M, 4M and 8M are within noise of each other, and 8M raises
+  the memory peak.
+- **Depth: 1 at 25% and 50%, 2 at 75%.** Depth 2 is no faster at 25% and 50%,
+  and it costs 35-47 MiB of cgroup headroom. At 25% that leaves only 12 MiB
+  between the peak and the cap. At 75% depth 2 was about 9% faster (within
+  the noise), with room to spare.
+
+**Settings for the experiments** (all with `LP_IO_THREADS=3 LP_IO_CHUNK=4M`):
+
+| cap | `LP_BUDGET` | `LP_PREFETCH_DEPTH` | tok/s | mmap (#4) | vs mmap | cgroup peak |
+|---|---|---|---|---|---|---|
+| 25% (501 MiB) | 375M | 1 | 1.12 | 0.59 | 1.9x | 454 MiB |
+| 50% (1003 MiB) | 875M | 1 | 1.56 | 0.60 | 2.6x | 907 MiB |
+| 75% (1505 MiB) | 1375M | 2 | 2.24 | 0.58 | 3.9x | 1421 MiB |
+
+The mmap numbers are single runs from #4. The 10-run matrix (#23) will give
+both sides properly. Seen as one rule: give prefetch a second layer of
+lookahead only when the cap leaves room for it (75% here).
 
 ## Hooking into llama.cpp (#13)
 **Decision: an `LD_PRELOAD` shim (`build/liblayerpager.so`), with no changes

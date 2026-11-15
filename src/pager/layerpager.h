@@ -25,7 +25,7 @@ typedef struct {
     size_t budget;           /* most bytes of the region resident at once; 0 = no limit.
                                 Over budget, the pager evicts before it fills. */
     int    no_tripwires;     /* 1 = don't track which layer the model is in (#18) */
-    int    no_prefetch;      /* 1 = no prefetch threads (#19); io_threads 0 = the default, 2 */
+    int    no_prefetch;      /* 1 = no prefetch threads (#19); io_threads 0 = the default, 3 */
 } lp_config_t;
 
 /* Default io_chunk (#16), from the fio numbers in docs/experiment-plan.md (#12):
