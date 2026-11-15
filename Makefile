@@ -14,6 +14,13 @@ all: $(BUILD)/lp_io_test
 $(BUILD)/lp_io_test: src/tools/lp_io_test.c src/pager/lp_io.c src/pager/lp_io.h | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc/pager -o $@ src/tools/lp_io_test.c src/pager/lp_io.c $(LDFLAGS)
 
+# LayerPager library sources, and the white-box test for lp_open/lp_close (#14)
+PAGER_SRC := src/pager/layerpager.c src/pager/lp_io.c
+PAGER_HDR := src/pager/layerpager.h src/pager/lp_internal.h src/pager/lp_io.h
+all: $(BUILD)/lp_open_test
+$(BUILD)/lp_open_test: src/tools/lp_open_test.c $(PAGER_SRC) $(PAGER_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc/pager -o $@ src/tools/lp_open_test.c $(PAGER_SRC) $(LDFLAGS)
+
 $(BUILD)/uffd_check: src/tools/uffd_check.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
