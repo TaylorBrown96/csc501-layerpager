@@ -6,7 +6,7 @@ set -euo pipefail
 
 sudo apt-get update
 sudo apt-get install -y \
-  build-essential cmake git curl wget python3 \
+  build-essential cmake git curl wget python3 python3-matplotlib \
   screen time fio \
   bison flex libncurses-dev libssl-dev libelf-dev libdw-dev dwarves zstd
 
