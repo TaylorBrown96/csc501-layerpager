@@ -40,6 +40,9 @@ Plots (results/plots/, one file per format):
   bytes_read   GiB read per run, with the whole-model-every-pass line
   peak_memory  cgroup peak vs. cap, with the cap line
 Each point is the median of the cell's runs; whiskers are the IQR.
+--paper draws them for a two-column paper instead (#27): 3.4 x 2.5 in, no
+title or subtitle (the caption says it), smaller type. For the report:
+  scripts/analysis/summarize.py --paper --formats pdf --plots docs/report/figures
 """
 import argparse
 import csv
@@ -119,6 +122,7 @@ def main():
     ap.add_argument("--out", default="results/summary.csv")
     ap.add_argument("--plots", default="results/plots", help="'' to skip the plots")
     ap.add_argument("--formats", default="png", help="comma-separated: png, svg, pdf")
+    ap.add_argument("--paper", action="store_true", help="column-width figures without titles, for the report")
     ap.add_argument("--layer-map", default="results/layer_map_qwen2.5-3b.csv")
     ap.add_argument("--compute-file", default="results/compute_time_matrix.txt")
     ap.add_argument("--compute-ms", type=float, help="override the compute time per token")
@@ -226,8 +230,10 @@ def plot_all(a, summary, limits, cap_mib, bound, model_bytes, passes):
 
     os.makedirs(a.plots, exist_ok=True)
     formats = [f.strip() for f in a.formats.split(",") if f.strip()]
+    paper = a.paper
+    fs = 7 if paper else 8.5          # labels, legend
     plt.rcParams.update({
-        "font.size": 9, "axes.edgecolor": AXIS, "axes.labelcolor": INK2,
+        "font.size": 7 if paper else 9, "axes.edgecolor": AXIS, "axes.labelcolor": INK2,
         "xtick.color": MUTED, "ytick.color": MUTED, "xtick.labelcolor": INK2, "ytick.labelcolor": INK2,
         "figure.facecolor": SURFACE, "axes.facecolor": SURFACE, "savefig.facecolor": SURFACE,
     })
@@ -235,7 +241,8 @@ def plot_all(a, summary, limits, cap_mib, bound, model_bytes, passes):
     sub = f"Median of {n_runs} cold-cache runs per point; whiskers show the interquartile range."
     # Caps rounded down, as in docs/experiment-plan.md (the limit is never exceeded).
     ticks = [f"{l}%\n{int(cap_mib[l]):,} MiB" for l in limits]
-    xlabel = f"memory cap (share of the {model_bytes / 2**30:.2f} GiB model file)"
+    xlabel = (f"memory cap (share of the {model_bytes / 2**30:.2f} GiB model)" if paper else
+              f"memory cap (share of the {model_bytes / 2**30:.2f} GiB model file)")
 
     def series(metric, scale=1.0, alt=None, names=None):
         """[(config, label, xs, med, q1, q3)] for the configs that have the metric."""
@@ -253,12 +260,17 @@ def plot_all(a, summary, limits, cap_mib, bound, model_bytes, passes):
         return out
 
     def figure(title, subtitle):
-        lines = subtitle.count("\n")    # extra subtitle lines push the legend and plot down
-        fig = plt.figure(figsize=(6.4, 4.4), dpi=200)
-        ax = fig.add_axes([0.12, 0.15, 0.64, 0.62 - 0.04 * lines])
-        fig.text(0.02, 0.955, title, fontsize=12, color=INK, weight="bold", va="top")
-        fig.text(0.02, 0.895, subtitle, fontsize=8.5, color=INK2, va="top", linespacing=1.35)
-        fig._legend_y = 0.855 - 0.045 * lines
+        if paper:   # the caption carries the title and subtitle
+            fig = plt.figure(figsize=(3.4, 2.5), dpi=300)
+            ax = fig.add_axes([0.18, 0.2, 0.56, 0.6])
+            fig._legend_y = 0.995
+        else:
+            lines = subtitle.count("\n")    # extra subtitle lines push the legend and plot down
+            fig = plt.figure(figsize=(6.4, 4.4), dpi=200)
+            ax = fig.add_axes([0.12, 0.15, 0.64, 0.62 - 0.04 * lines])
+            fig.text(0.02, 0.955, title, fontsize=12, color=INK, weight="bold", va="top")
+            fig.text(0.02, 0.895, subtitle, fontsize=8.5, color=INK2, va="top", linespacing=1.35)
+            fig._legend_y = 0.855 - 0.045 * lines
         ax.grid(axis="y", color=GRID, linewidth=0.6)
         ax.set_axisbelow(True)
         for s in ("top", "right"):
@@ -290,9 +302,9 @@ def plot_all(a, summary, limits, cap_mib, bound, model_bytes, passes):
     def direct_labels(fig, ax, labels):
         """Names at the right end of each line, in ink, nudged apart so none overlap."""
         fig.canvas.draw()
-        x_px = ax.transData.transform((limits[-1] + 2.5, 0))[0]
+        x_px = ax.transData.transform((limits[-1] + (4 if paper else 2.5), 0))[0]
         pts = sorted((ax.transData.transform((limits[-1], y))[1], t) for y, t in labels)
-        gap = 11 * fig.dpi / 72
+        gap = (fs + 2.5) * fig.dpi / 72
         placed = []
         for y, t in pts:
             if placed and y - placed[-1][0] < gap:
@@ -305,11 +317,12 @@ def plot_all(a, summary, limits, cap_mib, bound, model_bytes, passes):
         inv = ax.transData.inverted()
         for y, t in placed:
             xd, yd = inv.transform((x_px, y))
-            ax.text(xd, yd, t, color=INK2, fontsize=8.5, va="center", ha="left", clip_on=False)
+            ax.text(xd, yd, t, color=INK2, fontsize=fs, va="center", ha="left", clip_on=False)
 
     def save(fig, name, handles):
-        fig.legend(handles=handles, loc="upper left", bbox_to_anchor=(0.015, fig._legend_y), ncol=len(handles),
-                   frameon=False, fontsize=8.5, handlelength=1.8, columnspacing=1.2, labelcolor=INK2)
+        fig.legend(handles=handles, loc="upper left", bbox_to_anchor=(0.015, fig._legend_y),
+                   ncol=2 if paper else len(handles), frameon=False, fontsize=fs, handlelength=1.8,
+                   columnspacing=1.2, labelcolor=INK2)
         for f in formats:
             path = os.path.join(a.plots, f"{name}.{f}")
             fig.savefig(path)
@@ -329,9 +342,9 @@ def plot_all(a, summary, limits, cap_mib, bound, model_bytes, passes):
         i = limits.index(50)
         for c, _, xs, med, _, _ in ser:
             ax.annotate(f"{med[i]:,.0f}", (xs[i], med[i]), xytext=(-6, 7), textcoords="offset points",
-                        ha="right", fontsize=8, color=INK)
+                        ha="right", fontsize=fs - 0.5, color=INK)
         ax.annotate(f"{bound[50]:,.0f}", (50, bound[50]), xytext=(-6, 6), textcoords="offset points",
-                    ha="right", fontsize=8, color=INK2)
+                    ha="right", fontsize=fs - 0.5, color=INK2)
     direct_labels(fig, ax, labels)
     save(fig, "latency", handles)
 
@@ -356,7 +369,7 @@ def plot_all(a, summary, limits, cap_mib, bound, model_bytes, passes):
                      "Major faults for mmap and madvise. For LayerPager, its own userfaultfd (uffd) faults,\n"
                      "which major_faults doesn't count. Median of "
                      f"{n_runs} runs; whiskers show the IQR. Log scale.")
-    line_axes(ax, "faults per run (log scale)")
+    line_axes(ax, "faults per run (log)" if paper else "faults per run (log scale)")
     ax.set_yscale("log")
     labels, handles = [], []
     draw(ax, ser, labels, handles)
@@ -377,7 +390,8 @@ def plot_all(a, summary, limits, cap_mib, bound, model_bytes, passes):
     top = max(max(q3) for *_, q3 in ser)
     if passes:
         whole = model_bytes * passes / 2**30
-        reference(ax, [whole] * len(limits), "whole model per pass", labels, handles, style=":")
+        reference(ax, [whole] * len(limits), f"model x {passes:.0f} passes" if paper else "whole model per pass",
+                  labels, handles, style=":")
         top = max(top, whole)
     ax.set_ylim(0, top * 1.1)
     direct_labels(fig, ax, labels)
@@ -406,14 +420,14 @@ def plot_all(a, summary, limits, cap_mib, bound, model_bytes, passes):
         ax.bar(xs, med, width=width, color=COLOR[c], zorder=3)
         ax.errorbar(xs, med, yerr=[lo, hi], fmt="none", ecolor=INK2, elinewidth=1, capsize=0, zorder=4)
         handles.append(Patch(color=COLOR[c], label=NAMES[c]))
-        if c == "layerpager":   # the subject: how far under the cap it stays
+        if c == "layerpager" and not paper:   # the subject: how far under the cap it stays (too narrow in a column)
             for x, m, l in zip(xs, med, limits):
                 ax.annotate(f"{m:,.0f}", (x, m), xytext=(0, -4), textcoords="offset points",
-                            ha="center", va="top", fontsize=7.5, color="#ffffff", zorder=5)
+                            ha="center", va="top", fontsize=fs - 1, color="#ffffff", zorder=5)
     for i, l in enumerate(limits):
         ax.plot([i - 0.45, i + 0.45], [cap_mib[l]] * 2, linestyle="--", color=INK2, linewidth=1.2, zorder=5)
     ax.annotate("cap", (len(limits) - 1 + 0.45, cap_mib[limits[-1]]), xytext=(4, 0),
-                textcoords="offset points", va="center", fontsize=8.5, color=INK2)
+                textcoords="offset points", va="center", fontsize=fs, color=INK2)
     handles.append(Line2D([], [], linestyle="--", color=INK2, linewidth=1.2, label="cap"))
     ax.set_xticks(range(len(limits)))
     ax.set_xticklabels(ticks)

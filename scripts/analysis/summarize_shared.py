@@ -26,6 +26,8 @@ model files together. Metrics:
                             `median`, n = tokens
 
 Plot in --plots: shared_latency, each process's mean ms/token vs. cap.
+--paper draws it at column width without a title, for the report (#27), as in
+summarize.py.
 """
 import argparse
 import csv
@@ -99,6 +101,7 @@ def main():
     ap.add_argument("--out", default="results/shared_summary.csv")
     ap.add_argument("--plots", default="results/plots", help="'' to skip the plots")
     ap.add_argument("--formats", default="png")
+    ap.add_argument("--paper", action="store_true", help="column-width figure without a title, for the report")
     a = ap.parse_args()
     if a.collect:
         collect(a.collect, a.runs, a.tokens)
@@ -178,8 +181,10 @@ def plot(a, summary, limits, cap_mib, cells):
 
     os.makedirs(a.plots, exist_ok=True)
     formats = [f.strip() for f in a.formats.split(",") if f.strip()]
+    paper = a.paper
+    fs = 7 if paper else 8.5
     plt.rcParams.update({
-        "font.size": 9, "axes.edgecolor": AXIS, "axes.labelcolor": INK2,
+        "font.size": 7 if paper else 9, "axes.edgecolor": AXIS, "axes.labelcolor": INK2,
         "xtick.color": MUTED, "ytick.color": MUTED, "xtick.labelcolor": INK2, "ytick.labelcolor": INK2,
         "figure.facecolor": SURFACE, "axes.facecolor": SURFACE, "savefig.facecolor": SURFACE,
     })
@@ -187,18 +192,24 @@ def plot(a, summary, limits, cap_mib, cells):
     ticks = [f"{l}%\n{int(cap_mib[l]):,} MiB" for l in limits]
 
     def figure(title, subtitle, ylabel):
-        lines = subtitle.count("\n")
-        fig = plt.figure(figsize=(6.4, 4.4), dpi=200)
-        ax = fig.add_axes([0.12, 0.15, 0.64, 0.62 - 0.04 * lines])
-        fig.text(0.02, 0.955, title, fontsize=12, color=INK, weight="bold", va="top")
-        fig.text(0.02, 0.895, subtitle, fontsize=8.5, color=INK2, va="top", linespacing=1.35)
-        legend_y = 0.855 - 0.045 * lines
+        if paper:   # the caption carries the title and subtitle
+            fig = plt.figure(figsize=(3.4, 2.5), dpi=300)
+            ax = fig.add_axes([0.18, 0.2, 0.56, 0.6])
+            legend_y = 0.995
+        else:
+            lines = subtitle.count("\n")
+            fig = plt.figure(figsize=(6.4, 4.4), dpi=200)
+            ax = fig.add_axes([0.12, 0.15, 0.64, 0.62 - 0.04 * lines])
+            fig.text(0.02, 0.955, title, fontsize=12, color=INK, weight="bold", va="top")
+            fig.text(0.02, 0.895, subtitle, fontsize=8.5, color=INK2, va="top", linespacing=1.35)
+            legend_y = 0.855 - 0.045 * lines
         ax.grid(axis="y", color=GRID, linewidth=0.6)
         ax.set_axisbelow(True)
         for s in ("top", "right"):
             ax.spines[s].set_visible(False)
         ax.tick_params(length=0)
-        ax.set_xlabel("memory cap for both processes together (share of the two model files)")
+        ax.set_xlabel("cap for both processes (share of both models)" if paper else
+                      "memory cap for both processes together (share of the two model files)")
         ax.set_ylabel(ylabel)
         ax.set_xticks(limits)
         ax.set_xticklabels(ticks)
@@ -225,9 +236,9 @@ def plot(a, summary, limits, cap_mib, cells):
 
     def finish(fig, ax, legend_y, labels, handles, name):
         fig.canvas.draw()
-        x_px = ax.transData.transform((limits[-1] + 2.5, 0))[0]
+        x_px = ax.transData.transform((limits[-1] + (4 if paper else 2.5), 0))[0]
         pts = sorted((ax.transData.transform((limits[-1], y))[1], t) for y, t in labels)
-        gap, placed = 11 * fig.dpi / 72, []
+        gap, placed = (fs + 2.5) * fig.dpi / 72, []
         for y, t in pts:
             if placed and y - placed[-1][0] < gap:
                 y = placed[-1][0] + gap
@@ -235,9 +246,9 @@ def plot(a, summary, limits, cap_mib, cells):
         inv = ax.transData.inverted()
         for y, t in placed:
             xd, yd = inv.transform((x_px, y))
-            ax.text(xd, yd, t, color=INK2, fontsize=8.5, va="center", ha="left", clip_on=False)
-        fig.legend(handles=handles, loc="upper left", bbox_to_anchor=(0.015, legend_y), ncol=len(handles),
-                   frameon=False, fontsize=8.5, handlelength=1.8, columnspacing=1.2, labelcolor=INK2)
+            ax.text(xd, yd, t, color=INK2, fontsize=fs, va="center", ha="left", clip_on=False)
+        fig.legend(handles=handles, loc="upper left", bbox_to_anchor=(0.015, legend_y),
+                   ncol=2 if paper else len(handles), frameon=False, fontsize=fs, handlelength=1.8, columnspacing=1.2, labelcolor=INK2)
         for f in formats:
             path = os.path.join(a.plots, f"{name}.{f}")
             fig.savefig(path)
