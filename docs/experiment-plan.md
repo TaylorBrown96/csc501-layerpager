@@ -480,3 +480,72 @@ Ways to close the gap, for the report's future work:
   page cache.
 - Leave the pager a vCPU (`-t 3`), or pin its threads.
 - Pin more of the budget, to read less per pass.
+
+## Two models, one memory budget (#26)
+
+**Setup.** `scripts/bench/run_shared.sh` runs two llama.cpp processes in one
+cgroup, under a cap on both together: 25, 50 or 75% of the two model files.
+- The second model is a byte-identical copy of the first
+  (`models/<name>.copy.gguf`, made on the first call). It's a separate file, so
+  the processes share no page cache: for memory they are two different 2 GB
+  models. Both keep the same compute, so their output can still be checked
+  against the reference.
+- Each process runs baseline 1's command with `-t 2`, so 4 threads in total,
+  as in the matrix. Output at `-t 2` is identical to the `-t 4` reference.
+- LayerPager gives each process #21's settings for half the cap; at 50%, each
+  gets the same 875M budget as the single-model 50% runs. The two pagers don't
+  coordinate. Each one stays inside its own budget.
+- 5 runs per cell, cold cache each, shuffled per round like the matrix. Run
+  2026-11-15 23:13 to 2026-11-16 00:08 on the same VM (`results/shared_env.txt`).
+
+`scripts/analysis/summarize_shared.py --collect results/raw/shared` writes:
+- `results/shared_runs.csv`: one row per run, both processes as `a_*` / `b_*`
+- `results/shared_tokens.csv`: every pass, 2,970 rows
+- `results/shared_summary.csv`: median, IQR and min/max per (config, cap,
+  metric)
+- `results/plots/shared_latency.png`
+
+**Validity:** all 45 runs exited 0 with no OOM kill, both processes produced
+the reference text, and every cgroup peak was within the cap.
+
+Medians of the 5 runs (per-process numbers pool both processes, so n = 10):
+
+| cap (both files) | config | each process, ms/token | each, tok/s | pair, tok/s | GiB read | peak MiB |
+|---|---|---|---|---|---|---|
+| 25% (1,003 MiB) | mmap | 2,840 | 0.35 | 0.70 | 122.5 | 1,003 |
+| 25% | madvise | 2,338 | 0.43 | 0.85 | 102.8 | 1,003 |
+| 25% | layerpager | **1,235** | 0.81 | **1.62** | 103.2 | 892 |
+| 50% (2,007 MiB) | mmap | 2,755 | 0.36 | 0.73 | 122.4 | 2,007 |
+| 50% | madvise | 2,446 | 0.41 | 0.82 | 113.8 | 2,007 |
+| 50% | layerpager | **1,007** | 0.99 | **1.98** | 74.8 | 1,798 |
+| 75% (3,011 MiB) | mmap | 2,796 | 0.36 | 0.72 | 120.1 | 3,011 |
+| 75% | madvise | 1,920 | 0.52 | 1.04 | 83.0 | 3,011 |
+| 75% | layerpager | **675** | 1.48 | **2.96** | 45.8 | 2,826 |
+
+What it shows:
+- **LayerPager stays well ahead under sharing.** Per process it is 2.30x,
+  2.74x and 4.14x faster than mmap and 1.89x, 2.43x and 2.84x faster than
+  madvise at 25/50/75%. Even its slowest process-run beats each baseline's
+  fastest by 1.61x or more.
+- **The two pagers don't interfere.** LayerPager's shared runs read exactly
+  twice what one model read alone (103.2, 74.8 and 45.8 GiB, against 2 x 51.6,
+  2 x 37.4 and 2 x 22.9 in #23), because each pager stays inside its own
+  budget.
+- **madvise does interfere.** At 50% it read 113.8 GiB, against 2 x 41.8 =
+  83.6 alone. That is 36% more: its read-ahead for one model evicts pages the
+  other model still needs.
+- **mmap and madvise fill the shared cap.** LayerPager peaks 111-208 MiB
+  under it. mmap reads about 122 GiB, nearly both whole models on every pass,
+  at every cap, so a bigger shared budget doesn't help it.
+- **The two processes split the time evenly.** The faster / slower tok/s
+  per run was at most 1.027 for LayerPager (median 1.008) and 1.033 for mmap.
+  madvise was the least even: median 1.039, worst 1.20, and 1.39 in a pilot
+  run.
+- **Two LayerPager processes serve more than one.** At 50%, the pair produces
+  1.98 tok/s, against 1.29 for one model alone with `-t 4` in #23, with the
+  same memory per model. Each process is 29% slower than the single run
+  (1,007 against 781 ms/token), but the box serves 1.54x the tokens. This
+  fits #25: with 2 compute threads per process, the pagers' copying has more
+  room on the 4 vCPUs. This is not a pure cost-of-sharing number, since the
+  thread counts differ. For the baselines the pair gives 1.72x (mmap) and
+  1.32x (madvise) of one model's tokens/s.
