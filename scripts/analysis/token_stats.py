@@ -104,7 +104,9 @@ def main():
     cols = ["run", "n_gen", "mean_ms", "p50_ms", "p99_ms", "max_ms", "tok_s", "e2e_tok_s", "prompt_ms"]
     fmt = lambda v: f"{v:.3f}" if isinstance(v, float) else str(v)
     if args.csv:
-        w = csv.writer(sys.stdout)
+        # "\n", not csv's default "\r\n": run_matrix.sh pipes this through awk
+        # into metrics.txt, and a stray "\r" there hid prompt_ms (#23).
+        w = csv.writer(sys.stdout, lineterminator="\n")
         w.writerow(cols)
         for r in rows:
             w.writerow([fmt(r[c]) for c in cols])

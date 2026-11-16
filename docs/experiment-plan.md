@@ -273,3 +273,86 @@ What it shows:
 - The handful of other file faults in the layerpager runs (~550 per run) are
   llama.cpp's own executable and libraries loading after the cache drop, not
   the model. Those runs read the model only through O_DIRECT.
+
+## Full matrix (#23)
+
+**Run:** `scripts/bench/run_matrix.sh` with its defaults: mmap, madvise and
+layerpager x 25/50/75% x 10 runs, 90 runs in all, each with a cold VM cache
+and a seeded shuffle per round (seed 501). Run on 2026-11-15 from 20:25 to
+21:55 EST on Taylor's VM, untraced. LayerPager used the #21 settings for each
+cap.
+
+`results/matrix_env.txt` records the setup (`scripts/bench/record_env.sh`,
+which `run_matrix.sh` now runs at every start): the VM, kernel, llama.cpp
+commit (`8ca4060b7`), repo commit, model sha256 and the shims' builds. It
+marks the repo "with local changes"; that change was the env hook in
+`run_matrix.sh` itself. No measured source had changed: `liblayerpager.so`
+was built after the last `src/pager` commit (#21), and `make` had nothing to
+rebuild.
+
+**Validity:** all 90 runs exited 0 with no OOM kill, produced the same text as
+the uncapped reference, and stayed under the cap. None needed a rerun.
+
+**Files:**
+- `results/runs.csv`: one row per run (`collect_runs.py`).
+- `results/tokens_matrix.csv`: every forward pass of every run
+  (`collect_runs.py --tokens`), 2,970 rows.
+- `results/matrix_env.txt`: the setup record above.
+- `results/compute_time_matrix.txt`: `compute_time.sh` just before the matrix,
+  for #24's bound line.
+
+**First look** (medians of 10 runs; #24 does the full summary). Faults are the
+pager's own count for layerpager and `major_faults` for the others (#10).
+
+| cap | config | tok/s, median (min-max) | mean ms/token | GiB read per run | faults | peak MiB |
+|---|---|---|---|---|---|---|
+| 25% (501 MiB) | mmap | 0.42 (0.38-0.47) | 2,413 | 61.3 | 215,580 | 501 |
+| 25% | madvise | 0.54 (0.47-0.75) | 1,852 | 49.9 | 378,762 | 501 |
+| 25% | layerpager | 0.83 (0.60-1.04) | 1,202 | 51.6 | 6,640 | 452 |
+| 50% (1003 MiB) | mmap | 0.42 (0.36-0.45) | 2,364 | 61.3 | 211,196 | 1,003 |
+| 50% | madvise | 0.62 (0.53-0.75) | 1,619 | 41.8 | 315,448 | 1,003 |
+| 50% | layerpager | 1.29 (0.80-1.51) | 781 | 37.4 | 4,372 | 905 |
+| 75% (1505 MiB) | mmap | 0.41 (0.39-0.43) | 2,442 | 60.1 | 207,133 | 1,505 |
+| 75% | madvise | 0.64 (0.47-0.72) | 1,562 | 42.3 | 317,296 | 1,505 |
+| 75% | layerpager | 1.75 (1.18-2.23) | 570 | 22.9 | 1,478 | 1,419 |
+
+- At 50%, LayerPager's mean latency is 3.0x lower than mmap's (95% bootstrap
+  CI 2.5-3.5x) and 2.1x lower than madvise's (1.7-2.5x). Even LayerPager's
+  slowest run beat mmap's fastest by 1.75x.
+- mmap and madvise reach the cap (their page cache fills it). LayerPager
+  stays 50-99 MiB under it.
+- mmap reads about 61 GiB per run at every cap, roughly the whole model every
+  token, so more memory doesn't help it (#4, #22). LayerPager reads less as the
+  cap grows (51.6, 37.4, then 22.9 GiB), because its pinned layers stay
+  resident.
+- At 25%, LayerPager reads slightly more than madvise (51.6 against 49.9 GiB)
+  and is still 1.5x faster, because most of its reads happen on the prefetch
+  threads while llama.cpp computes (#22).
+
+**The host was noisy, so absolute speeds are low.** Every config ran slower
+than in earlier sessions. For example, mmap ran at 0.42 tok/s against about
+0.6 in #4, and LayerPager at 50% ran at 1.29 against 1.56 in #21. I/O was not
+the cause:
+- `io_bandwidth.sh` right after the matrix read 17.2 GB/s at 4M x 4 threads,
+  against 17.5 in #12.
+- LayerPager's fault stall per token was the same as in #21's confirm runs:
+  243, 166 and 96 ms at 25/50/75%, against 233, 164 and 97 ms.
+
+The extra time was all CPU-side. LayerPager's per-token time outside stalls
+grew from 649, 477 and 354 ms to 956, 616 and 473 ms. `compute_time.sh` just
+before the matrix had a normal median (124 ms/token, 129 in #12), but 6 of its
+16 runs were 2-9x slower, and the VM reported no steal. So other tenants on
+the VCL host were taking CPU on and off.
+
+What this means for the results:
+- The comparison between configs holds. Rounds were shuffled and no round was
+  slow overall (each round averaged 0.93-1.06 of the cell medians), so the
+  noise hit every config alike.
+- Absolute tok/s are 17-30% below the earlier sessions, and spread and p99
+  are inflated.
+  This is worst for LayerPager (CV 15-20%, against 3-8% for mmap). Its I/O
+  waits didn't change, so its time is mostly CPU time, and CPU is what the
+  host was short of.
+- Report these numbers as measured, with this caveat. A rerun on a quiet
+  night, into a separate output folder, would give better absolute numbers
+  but isn't needed for #25's criteria.
