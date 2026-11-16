@@ -104,6 +104,8 @@ total=$(( n_cells * runs ))
 if (( !dry )); then
   mkdir -p "$out"
   sudo -v
+  # What this call ran on (#23); appended, so a resumed matrix keeps every VM.
+  { echo "=== run_matrix.sh -n $runs -c \"$configs\" -l \"$limits\" -S $seed"; scripts/bench/record_env.sh; } >>"$out/env.txt"
   if [[ ! -s "$out/reference.out" ]]; then
     echo "making $out/reference.out (plain mmap, no cap) ..."
     "$LLAMA" "${ARGS[@]}" >"$out/reference.out.tmp" 2>/dev/null

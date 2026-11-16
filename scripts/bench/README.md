@@ -14,6 +14,7 @@ Owner: Ayden (with Taylor on experiment runs)
 | `build/libmadvise_shim.so` | baseline 2 (#8): `LD_PRELOAD` shim adding `MADV_SEQUENTIAL` + `MADV_WILLNEED` to the plain mmap. Source in `src/tools/madvise_shim.c`, built by `make` |
 | `build/libtoken_timer.so` | per-token latency (#9): `LD_PRELOAD` shim that times every forward pass and writes a CSV; `scripts/analysis/token_stats.py` turns it into mean / p99 / tokens/sec. Source in `src/tools/token_timer.c` |
 | `run_matrix.sh`    | the experiment matrix (#11): configs x limits x N cold-cache runs, one folder per run under `results/raw/`, resumable |
+| `record_env.sh`    | prints what a run happened on: VM, kernel, memory, cgroup controllers, llama.cpp and repo commits, model sha256, shim builds (#23). `-q` skips the sha256 |
 
 Configs: `mmap`, `madvise` (MADV_SEQUENTIAL + MADV_WILLNEED), `layerpager`.
 Limits: 25%, 50%, 75% of the model file size.
@@ -26,6 +27,7 @@ scripts/bench/run_matrix.sh -d               # dry run: print the order and ever
 scripts/bench/run_matrix.sh                  # 3 configs x 25/50/75% x 10 runs (about 2 h)
 scripts/bench/run_matrix.sh -n 3 -c "mmap layerpager" -l 50   # a subset
 scripts/analysis/collect_runs.py > results/runs.csv           # one row per finished run
+scripts/analysis/collect_runs.py --tokens results/tokens_matrix.csv > results/runs.csv  # plus every pass
 ```
 
 Options: `-n RUNS` (default 10), `-c CONFIGS` (`mmap madvise layerpager`),
@@ -66,9 +68,15 @@ Each run gets `DIR/<config>/<limit>/<run>/`, e.g. `results/raw/madvise/50/03/`:
   identical. Invalid runs are flagged on the progress line (`EXIT=`, `OOM`,
   `OUTPUT-DIFFERS`).
 - **Progress.** One line per run: tok/s, p99, cgroup peak, MiB read and an ETA.
+- **Setup record.** Every call appends a header line and `record_env.sh`'s
+  output to `DIR/env.txt`, so a matrix resumed on another VM records both.
+  Copy it next to the committed results (#23: `results/matrix_env.txt`).
 
-`scripts/analysis/collect_runs.py [DIR]` writes one CSV row per finished run,
-with every `metrics.txt` key as a column plus `valid`.
+`scripts/analysis/collect_runs.py [--tokens FILE] [DIR]` writes one CSV row
+per finished run, with every `metrics.txt` key as a column plus `valid`.
+`--tokens FILE` also writes every run's `tokens.csv` into one file, with
+`config`, `limit_pct` and `run` in front. `results/raw/` stays out of git, so
+this is how the per-pass latencies get committed.
 
 ## check_identical.sh
 

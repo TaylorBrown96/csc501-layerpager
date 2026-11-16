@@ -1,0 +1,25 @@
+# compute_time.sh before the #23 matrix (no cap, warm cache), 2026-11-15 ~20:22 EST, vclvm178-163.vcl.ncsu.edu, 6.8.0-54-generic
+# probe 1 (10 runs)
+warm-up run (fills the page cache)
+run 1: generation  124.16 ms/token   prompt   60.08 ms/token
+run 2: generation  591.62 ms/token   prompt   60.48 ms/token
+run 3: generation  110.08 ms/token   prompt   59.44 ms/token
+run 4: generation  237.34 ms/token   prompt  315.13 ms/token
+run 5: generation  110.08 ms/token   prompt   59.78 ms/token
+run 6: generation  299.61 ms/token   prompt  350.66 ms/token
+run 7: generation  112.41 ms/token   prompt   61.07 ms/token
+run 8: generation  265.43 ms/token   prompt  226.97 ms/token
+run 9: generation  123.84 ms/token   prompt   63.47 ms/token
+run 10: generation  120.70 ms/token   prompt   63.21 ms/token
+
+median generation: 124.00 ms/token (8.06 tokens/s), range 110.08-591.62
+
+# probe 2 (6 runs)
+run 1: generation  122.47 ms/token   prompt   62.87 ms/token
+run 2: generation  125.26 ms/token   prompt   63.14 ms/token
+run 3: generation 1117.63 ms/token   prompt   59.17 ms/token
+run 4: generation  113.08 ms/token   prompt   61.12 ms/token
+run 5: generation  113.22 ms/token   prompt   60.75 ms/token
+run 6: generation  311.68 ms/token   prompt   61.99 ms/token
+
+median generation: 123.87 ms/token (8.07 tokens/s), range 113.08-1117.63

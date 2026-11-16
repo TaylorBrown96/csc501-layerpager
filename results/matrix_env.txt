@@ -1,0 +1,18 @@
+=== run_matrix.sh -n 10 -c "mmap madvise layerpager" -l "25 50 75" -S 501
+date:                  2026-11-15T20:25:21-05:00
+host:                  vclvm178-163.vcl.ncsu.edu
+kernel:                6.8.0-54-generic
+os:                    Ubuntu 24.04.2 LTS
+cpu:                   Intel Xeon Processor (Skylake, IBRS), 4 vCPU, hypervisor KVM
+memory:                7941 MiB total, 6463 MiB available
+swap:                  2047 MiB (off inside the cgroup: memory.swap.max=0)
+thp:                   always [madvise] never
+cgroup_controllers:    cpu memory pids
+model_disk:            /dev/mapper/ubuntu-root ext4
+llama_cpp_commit:      8ca4060b7
+repo_commit:           8ad5c13 (with local changes)
+model:                 qwen2.5-3b-instruct-q4_k_m.gguf, 2104932768 bytes
+model_sha256:          626b4a6678b86442240e33df819e00132d3ba7dddfe1cdc4fbb18e0a9615c62d
+liblayerpager.so:      built 2026-11-15T02:53:37-05:00, sha256 5938cb7b343da942
+libmadvise_shim.so:    built 2026-11-15T20:21:00-05:00, sha256 2e793d6a626e24ba
+libtoken_timer.so:     built 2026-11-15T20:21:01-05:00, sha256 6094c9de32aac045
