@@ -13,10 +13,16 @@ out.
 --tokens FILE also writes every finished run's tokens.csv (one row per forward
 pass, #9) into FILE, with config, limit_pct and run in front, so the per-pass
 latencies can be committed while results/raw stays out of git (#23).
+
+A few columns come from the run's log.txt instead of metrics.txt (#25):
+  user_s, sys_s, cpu_pct   CPU time of the whole run, from `time -v`
+  lp_stall_ms, lp_passes   LayerPager's stats line: time llama.cpp's threads
+                           waited in faults, and forward passes seen
 """
 import argparse
 import csv
 import os
+import re
 import sys
 
 FIRST = ["config", "limit_pct", "run", "valid", "tok_s", "mean_ms", "p50_ms", "p99_ms", "max_ms",
@@ -38,6 +44,30 @@ def read_metrics(path):
     return m
 
 
+LOG_FIELDS = [
+    ("user_s", r"^\s*User time \(seconds\): ([\d.]+)"),
+    ("sys_s", r"^\s*System time \(seconds\): ([\d.]+)"),
+    ("cpu_pct", r"^\s*Percent of CPU this job got: (\d+)%"),
+    ("lp_stall_ms", r"^layerpager: faults=.* stall=([\d.]+) ms"),
+    ("lp_passes", r"^layerpager: faults=.* passes=(\d+)"),
+]
+
+
+def read_log(path):
+    """The LOG_FIELDS found in a run's log.txt."""
+    try:
+        with open(path, errors="replace") as f:
+            t = f.read()
+    except OSError:
+        return {}
+    out = {}
+    for k, rx in LOG_FIELDS:
+        found = re.findall(rx, t, re.M)
+        if found:
+            out[k] = found[-1]
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description="Collect run_matrix.sh's runs into one CSV.")
     ap.add_argument("dir", nargs="?", default="results/raw")
@@ -52,6 +82,8 @@ def main():
             unfinished += 1
             continue
         m = read_metrics(os.path.join(d, "metrics.txt"))
+        for k, v in read_log(os.path.join(d, "log.txt")).items():
+            m.setdefault(k, v)
         m["_dir"] = d
         m["valid"] = "yes" if (m.get("exit_code") == "0" and m.get("oom_kill") == "0"
                                and m.get("identical") == "yes") else "no"
