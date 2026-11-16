@@ -1,0 +1,678 @@
+\documentclass[conference]{IEEEtran}
+% LayerPager final report (#27). Build: cd docs/report && latexmk -pdf report.tex
+% Figures come from the analysis scripts (see docs/report/README.md).
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,calc}
+\usepackage[hidelinks]{hyperref}
+
+\graphicspath{{figures/}}
+\newcommand{\lp}{LayerPager}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\us}{\,$\mu$s}
+
+\begin{document}
+
+\title{LayerPager: Predictive User-Space Paging\\for Memory-Constrained CPU Inference}
+
+\author{\IEEEauthorblockN{Taylor J. Brown and Ayden P. Franklin}
+\IEEEauthorblockA{CSC 501 course project, North Carolina State University}}
+
+\maketitle
+
+\begin{abstract}
+The usual way to run a language model whose weights do not fit in memory is to
+\code{mmap} the weight file and let the kernel page. Under a memory cap this
+fails badly. The model reads its weights in the same order on every token, and
+LRU-style reclaim evicts exactly the pages the next token needs, so llama.cpp
+re-reads almost the whole 2\,GB model for every token and runs 14 times slower.
+We built \lp{}, a user-space pager that serves an unmodified llama.cpp's weight
+mapping through \code{userfaultfd}. It learns which layer the model is in from
+a ``tripwire'' page per layer, keeps a fixed set of layers resident, streams the
+rest with \code{O\_DIRECT} reads on prefetch threads, and evicts each streamed
+layer as soon as the model moves past it, all inside an explicit memory budget.
+On Qwen2.5-3B (Q4\_K\_M) under a cgroup cap of 50\% of the model, \lp{} cuts mean
+per-token latency 3.0$\times$ against plain \code{mmap} and 2.1$\times$ against
+\code{mmap} with \code{madvise} hints, and stays under the cap in every run.
+When two models share one cap, it keeps a 2.3--4.1$\times$ lead over
+\code{mmap}, and the two pagers do not interfere with each other. \lp{} is still
+6.3$\times$ slower than a best-case bound. We show that the gap is CPU, not I/O:
+copying pages in with \code{UFFDIO\_COPY} competes with llama.cpp's threads for
+the four vCPUs, and running llama.cpp with one fewer thread makes \lp{}
+1.36$\times$ faster.
+\end{abstract}
+
+% ---------------------------------------------------------------------------
+\section{Introduction}
+
+Small machines such as robots, edge servers and student VMs often have to run a
+model that is larger than the memory they have, or share a little memory between
+several models. The common answer is to memory-map the weight file. llama.cpp
+does this by default~\cite{llamacpp}: it maps the GGUF file and reads weights
+straight from the mapping, so the kernel brings pages in on demand and can drop
+them again under pressure.
+
+That works while the model fits. Under a cap it does not. In our first
+experiment, llama.cpp ran Qwen2.5-3B~\cite{qwen25} at 8.1~tokens/s with no
+limit, and at about 0.6~tokens/s under any cgroup cap from 25\% to 75\% of the
+model, a 14$\times$ slowdown. Each run read about 61\,GiB from storage to
+generate 32 tokens: nearly the whole 2\,GB model for every token. The reason is
+the access pattern. Every forward pass reads all 36 layers and the output
+weights in the same order, a cyclic scan larger than memory, which is the worst
+case for LRU: by the time a page is needed again it has always just been
+evicted~\cite{belady66,lirs}.
+
+The same regularity is what makes the problem solvable. A model's next read is
+not a guess; it is the next layer. \lp{} is a pager in user space that uses that
+knowledge. It takes over llama.cpp's weight mapping with an \code{LD\_PRELOAD}
+shim and serves its page faults through \code{userfaultfd}~\cite{uffd}. It
+follows the model's progress layer by layer, keeps a resident set that does not
+churn, and loads the next streamed layer while the model computes the current
+one.
+
+Our contributions are:
+\begin{itemize}
+\item A user-space pager for an \emph{unmodified} inference engine, built on
+  user-mode-only \code{userfaultfd}, so it needs no root and no custom kernel
+  (Section~\ref{sec:design}).
+\item ``Tripwire'' layer tracking, which follows the model's position exactly
+  at about 0.7\% cost, and a resident-set policy with multi-threaded prefetch
+  that keeps reads close to the minimum for a given budget.
+\item A careful evaluation: 90 cold-cache runs over three configurations and
+  three caps, a check of our success criteria, an analysis of the remaining gap
+  to a best-case bound, a kernel-side trace of the fault path, and a two-model
+  experiment (Sections~\ref{sec:method}--\ref{sec:results}).
+\end{itemize}
+
+At a 50\% cap, \lp{} is 3.0$\times$ faster than plain \code{mmap} and
+2.1$\times$ faster than \code{mmap} with \code{madvise} hints, meeting every
+success criterion we set in our proposal.
+
+% ---------------------------------------------------------------------------
+\section{Background}
+\label{sec:background}
+
+\subsection{Paging model weights with \code{mmap}}
+llama.cpp maps the whole GGUF file read-only with \code{MAP\_SHARED} and
+\code{MAP\_POPULATE}, advises \code{POSIX\_MADV\_WILLNEED}, and from then on
+reads weights only with ordinary loads. The pages are file-backed, so under a
+memory cap the kernel can drop them and read them again later. Each generated
+token touches the same 1,835\,MiB of weights (all layers plus the output
+matrix) in the same order. For such a loop of $N$ pages in a cache of
+$k < N$ pages, LRU misses on every reference, while the optimal policy keeps
+almost $k$ pages resident and misses only about $N-k$ times per
+loop~\cite{belady66}. \code{madvise(MADV\_SEQUENTIAL)}~\cite{madvise} enlarges
+readahead and lets the kernel reclaim pages it has already read first. That
+helps, but the kernel still does not know which pages come next.
+
+\subsection{\code{userfaultfd}}
+\code{userfaultfd}~\cite{uffd} lets a process register a range of anonymous
+memory and receive its missing-page faults as messages on a file descriptor.
+A handler thread resolves a fault with \code{UFFDIO\_COPY}, which allocates
+pages, copies data into them, maps them and wakes the waiting threads. On our
+VM \code{vm.unprivileged\_userfaultfd} is 0, so we use
+\code{UFFD\_USER\_MODE\_ONLY}. It works without privileges but only reports
+faults from user mode; a kernel access to a missing page in the range, such as
+a \code{read()} into it, fails with \code{EFAULT}.
+
+\subsection{Memory caps with cgroup v2}
+We cap memory with cgroup v2's \code{memory.max}~\cite{cgroupv2} and turn swap
+off inside the group. Page-cache pages can be reclaimed under the cap, but
+anonymous pages cannot, so a process whose anonymous memory exceeds the cap is
+OOM-killed. A pager that holds weights in anonymous memory must therefore
+enforce its own budget.
+
+% ---------------------------------------------------------------------------
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[
+  font=\small,
+  box/.style={draw=black!60, rounded corners=2pt, align=center, inner sep=4pt, minimum height=9mm},
+  arr/.style={-{Stealth[length=2mm]}, semithick, draw=black!75},
+  lab/.style={font=\scriptsize, text=black!80, align=center, inner sep=1.5pt},
+]
+\node[box, fill=blue!7, minimum width=40mm] (llama) at (0.4,0)
+  {llama.cpp (unmodified)\\4 compute threads};
+\node[box, fill=black!4, minimum width=40mm] (shim) at (11.6,0)
+  {\code{LD\_PRELOAD} shim: \code{mmap} of\\the model returns the region};
+\node[box, fill=orange!8, minimum width=152mm] (region) at (6,-2.2)
+  {Model region: anonymous memory registered with \code{userfaultfd}, same size and offsets as the GGUF file};
+\node[box, fill=green!7, minimum width=32mm] (handler) at (0.4,-4.9)
+  {Fault handler\\thread};
+\node[box, fill=green!7, minimum width=44mm] (policy) at (6,-4.9)
+  {Policy: tripwires, resident set\\(pinned / streamed), budget};
+\node[box, fill=green!7, minimum width=32mm] (workers) at (11.6,-4.9)
+  {3 prefetch\\workers};
+\node[box, fill=black!4, minimum width=64mm] (file) at (6,-7.0)
+  {GGUF file on disk, read with \code{O\_DIRECT} in 4\,MiB chunks};
+
+\draw[arr] (llama.south) -- node[lab, right] {loads weights} (llama.south |- region.north);
+\draw[arr] (shim.south) -- node[lab, left] {region} (shim.south |- region.north);
+\draw[arr] ($(region.south -| handler.north)+(-0.8,0)$) -- node[lab, left] {fault} ($(handler.north)+(-0.8,0)$);
+\draw[arr] ($(handler.north)+(0.8,0)$) -- node[lab, right] {\code{UFFDIO\_COPY}} ($(region.south -| handler.north)+(0.8,0)$);
+\draw[arr] (handler.east) -- node[lab, above] {entered\\unit $u$} (policy.west);
+\draw[arr] (policy.east) -- node[lab, above] {queue next\\unit} (workers.west);
+\draw[arr] (policy.north) -- node[lab, right] {evict the streamed unit just left\\(\code{MADV\_DONTNEED})} (policy.north |- region.south);
+\draw[arr] (workers.north) -- node[lab, left] {\code{UFFDIO\_COPY}} (workers.north |- region.south);
+\draw[arr] (file.west) -| node[lab, pos=0.75, left] {reads} (handler.south);
+\draw[arr] (file.east) -| node[lab, pos=0.75, right] {reads} (workers.south);
+\end{tikzpicture}
+\caption{\lp{}'s structure. llama.cpp runs unchanged; the shim gives it a
+\code{userfaultfd} region in place of the file mapping. Faults go to the
+handler, which fills the missing chunk and reports tripwire faults (the model
+entering a new unit) to the policy. The policy queues the next streamed unit
+for the prefetch workers and evicts the streamed unit the model just left.}
+\label{fig:design}
+\end{figure*}
+
+\section{Design}
+\label{sec:design}
+
+Fig.~\ref{fig:design} shows \lp{}'s parts. It is about 1,700 lines of C in a
+shared library, plus about 1,400 lines of tests that run it against a simulated
+model.
+
+\subsection{Hooking into llama.cpp}
+We first traced every \code{mmap}, \code{munmap} and \code{madvise} llama.cpp
+makes. It maps the whole file once, unmaps the 5.96\,MB header after loading,
+and makes no paging calls at all while generating; it then unmaps the rest at
+exit. So a small \code{LD\_PRELOAD} shim is enough. When llama.cpp maps the
+model file (matched by device and inode), the shim returns \lp{}'s region
+instead, without \code{MAP\_POPULATE}, which would fault in the whole file. It
+ignores llama.cpp's \code{madvise} calls on the region, because the pager
+decides what is resident, and an \code{munmap} first stops all pager activity in
+the range. The region has the file's size and layout, because llama.cpp
+computes tensor pointers as base plus file offset. The shim runs the same
+binary with the same arguments as the baselines, so the configurations differ
+only in paging.
+
+\subsection{Model layout}
+\lp{} reads the tensor table from the GGUF header and groups tensors into 37
+\emph{units}: layers 0--35, then the output tensors. The layout has traps.
+Layers are stored in name order (0, 1, 10--19, 2, 20, \ldots), so the next
+layer is usually elsewhere in the file. Layer 21 is split into two extents
+around layers 3--9. No extent boundary is page-aligned, so each pair of
+neighbouring extents shares a page. Layers are 41.4--47.0\,MiB. The output
+matrix (243.4\,MiB) is read in full every token, while the token embedding
+table (166.9\,MiB) contributes one row per token.
+
+\subsection{Fault path}
+The handler thread fills the 4\,MiB chunk around a faulting page. It reads the
+missing pages with \code{O\_DIRECT} into an aligned buffer, so the page cache
+never keeps a second copy, and installs them with \code{UFFDIO\_COPY}, which
+also wakes every thread waiting in the range. \code{EEXIST} means another thread
+installed the page first, and \code{ENOENT} means llama.cpp unmapped it. Per
+4\,MiB chunk, the read took 0.67\,ms and \code{UFFDIO\_COPY} 1.95\,ms
+(1.9\us{} per page, 5.6$\times$ a plain \code{memcpy}), because the kernel
+allocates, charges and maps each page separately. One fill thread therefore
+tops out near 1.6\,GB/s, which is why prefetch uses several.
+
+\subsection{Tracking layers with tripwires}
+To know where the model is without changing llama.cpp, \lp{} keeps one
+\emph{tripwire} page per unit missing: the page lying wholly inside the unit's
+first weight (\code{attn\_norm.weight}, 8\,KiB, or \code{output\_norm} for the
+output unit). Only the first operation of that unit reads it, so a fault on it
+means ``the model has entered unit $u$''. When that happens, the previous
+unit's tripwire is dropped again with \code{MADV\_DONTNEED} to re-arm it for
+the next token. Fills never install an armed tripwire, so reading the tensor
+next to it does not trip it. Tracking is exact: a run's 33 passes produce
+exactly 33$\times$37 = 1,221 unit entries in order, even with eviction going on.
+The pass times it measures match llama.cpp's own (134.1 against 134.3\,ms per
+token), and it costs 37 faults of about 25\us{} per token, about 0.7\%, which
+is below the VM's noise.
+
+\subsection{Resident set and eviction}
+Our proposal planned to evict layer $i-1$ while prefetching $i+1$. That is not
+enough. For a cyclic scan, the bytes read per token equal all the weights minus
+the weights kept across tokens, whatever the eviction order, and evicting only
+the previous layer keeps almost nothing across tokens. \lp{} therefore splits
+units into \emph{pinned} and \emph{streamed}:
+\begin{itemize}
+\item \textbf{Pinned:} the output unit, which is read in full every token,
+  plus as many layers as the budget allows after a reserve for two streamed
+  layers, one chunk and 16\,MiB of embedding rows. Pinned layers are spread
+  evenly through the model, so that between two streamed layers there is pinned
+  work that prefetch can overlap with. Pinned pages are never evicted.
+\item \textbf{Streamed:} every other layer. A streamed unit is evicted with
+  \code{MADV\_DONTNEED} as soon as the next unit's tripwire fires, because
+  nothing reads it again until the next token.
+\end{itemize}
+A fault fills only pages of the faulting unit (a shared edge page alone), so a
+fault never pulls in part of the neighbouring layer in the file. Oldest-first
+eviction remains as a safety net if the budget would still be exceeded. With
+budgets of 375, 875 and 1,375\,MiB, this pins the output unit plus 0, 10 and 21
+layers.
+
+\subsection{Prefetch}
+When the model enters unit $u$, the handler queues the next streamed units
+(the prefetch depth) as 4\,MiB jobs, but only while they fit in the budget.
+Three worker threads read and install them. Every fill, by a worker or the
+handler, first claims its pages with an atomic \emph{in-flight} bit, so two
+threads never read the same page. If the model faults on a page that a worker
+is still reading, the handler fills only that page. Jobs for units the model
+has already passed are dropped.
+
+\subsection{Tuning}
+\lp{}'s budget must leave room for llama.cpp's own memory (KV cache, compute
+buffers, the binary): the cgroup peak was about the budget plus 110\,MiB. We set
+the budget to the cap minus 125\,MiB. A sweep of 78 runs over prefetch depth,
+chunk size and worker count chose 3 workers, 4\,MiB chunks, and depth 1 at the
+25\% and 50\% caps and 2 at 75\%. One worker could not keep up: it caused tens
+of thousands of late faults.
+
+% ---------------------------------------------------------------------------
+\section{Methodology}
+\label{sec:method}
+
+\textbf{Platform.} An NC State VCL virtual machine: 4 vCPUs (Intel Skylake,
+KVM), 7.8\,GiB of RAM, Ubuntu 24.04.2 with its stock 6.8.0-54-generic kernel.
+The model sits on the VM's local ext4 disk. No kernel changes were needed.
+
+\textbf{Workload.} llama.cpp's \code{llama-completion} (commit
+\code{8ca4060b7}) runs Qwen2.5-3B-Instruct in Q4\_K\_M (2,104,932,768 bytes, 36
+layers) with a fixed prompt and seed, generating 32 tokens with 4 threads. That
+is 33 forward passes: a warm-up, the prompt, and 31 generated tokens. Two flags
+matter for paging. \code{-c 512} avoids a 1.2\,GB default KV cache, and
+\code{--no-repack} stops llama.cpp from copying weights into anonymous memory,
+where the cap would OOM-kill them instead of paging them.
+
+\textbf{Configurations.} All three run the same binary and arguments and
+differ only in what is preloaded:
+\begin{enumerate}
+\item \emph{mmap}: stock llama.cpp.
+\item \emph{madvise}: a shim adds \code{MADV\_SEQUENTIAL} and a whole-file
+  \code{MADV\_WILLNEED} to llama.cpp's mapping. We also built a per-layer
+  \code{WILLNEED} mode, using \code{mprotect} tripwires. It never helped: at
+  25\% it was 18\% slower, because a layer read early was evicted before use.
+\item \emph{\lp{}}, with the tuned settings.
+\end{enumerate}
+
+\textbf{Memory caps.} \code{memory.max} is 25, 50 or 75\% of the model file
+(501, 1,003 and 1,505\,MiB), with swap off. A run with an OOM kill would be
+invalid; none occurred.
+
+\textbf{Fairness.} Every run drops the page cache first. Every run's generated
+text is compared byte for byte with an uncapped reference, and all of them
+matched. Each cell has 10 runs, executed in rounds of all nine cells in a seeded
+random order, so slow periods on the VM spread over every configuration. We
+report medians and interquartile ranges (IQR).
+
+\textbf{Metrics.} Per-token latency comes from a small preloaded timer around
+llama.cpp's forward pass; mean latency is over the 31 generated tokens, and its
+tokens/s matches llama.cpp's own. p99 is pooled over the 310 generated tokens
+of a cell, because one run's p99 would just be its slowest token. Bytes read,
+major faults and peak memory (\code{memory.peak}) come from the cgroup. The
+kernel does not count \code{userfaultfd} faults as major faults, so for \lp{} we
+report its own fault count instead.
+
+\textbf{Best-case bound.} Following our proposal, the bound per token is
+$\max(\text{compute}, \text{I/O})$. Compute is 124\,ms per token, the median of
+16 uncapped warm-cache runs. I/O is the weights an ideal pager could not keep
+resident, $1{,}834.8\,\text{MiB} - (\text{cap} - 100\,\text{MiB})$, read at
+9,893\,MB/s, the measured \code{O\_DIRECT} rate with 1\,MiB reads on 4 threads.
+That gives 152\,ms per token at 25\% (I/O-bound) and 124\,ms at 50\% and 75\%
+(compute-bound).
+
+\textbf{Caveats.} The VCL host caches our disk image: \code{O\_DIRECT} reads
+reached 17.5\,GB/s, more than any single disk delivers. ``Cold'' therefore means
+a cold \emph{VM} cache. The host was also noisy on the night of the main runs.
+Every configuration ran 17--30\% slower than in earlier sessions, while disk
+bandwidth and \lp{}'s fault-wait time were unchanged, so the extra time was
+CPU contention from other tenants. No round was slow overall (each round
+averaged 0.93--1.06 of the cell medians), so the comparisons hold, but absolute
+speeds are pessimistic and spreads are inflated.
+
+% ---------------------------------------------------------------------------
+\section{Results}
+\label{sec:results}
+
+\begin{table}[t]
+\caption{Main matrix: medians of 10 cold-cache runs. p99 is pooled over each
+cell's 310 generated tokens.}
+\label{tab:matrix}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}llrrrrr@{}}
+\toprule
+cap & config & ms/token & tok/s & p99 ms & GiB read & peak MiB \\
+\midrule
+25\% & mmap    & 2,413 & 0.42 & 4,068 & 61.3 & 501 \\
+     & madvise & 1,852 & 0.54 & 3,440 & 49.9 & 501 \\
+     & \lp{}   & \textbf{1,202} & \textbf{0.83} & \textbf{2,456} & 51.6 & 452 \\
+     & bound   & 152 & 6.58 & & & \\
+\midrule
+50\% & mmap    & 2,364 & 0.42 & 4,019 & 61.3 & 1,003 \\
+     & madvise & 1,619 & 0.62 & 3,183 & 41.8 & 1,003 \\
+     & \lp{}   & \textbf{781} & \textbf{1.29} & \textbf{2,308} & 37.4 & 905 \\
+     & bound   & 124 & 8.06 & & & \\
+\midrule
+75\% & mmap    & 2,442 & 0.41 & 4,127 & 60.1 & 1,505 \\
+     & madvise & 1,562 & 0.64 & 3,306 & 42.3 & 1,505 \\
+     & \lp{}   & \textbf{570} & \textbf{1.75} & \textbf{2,168} & 22.9 & 1,419 \\
+     & bound   & 124 & 8.06 & & & \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{latency}
+\caption{Mean per-token latency against the memory cap (median of 10 runs;
+whiskers show the IQR), with the best-case bound.}
+\label{fig:latency}
+\end{figure}
+
+\subsection{Main comparison}
+Table~\ref{tab:matrix} and Figs.~\ref{fig:latency}--\ref{fig:peak} give the
+results.
+
+\textbf{mmap gains nothing from more memory.} It needs about 2.4\,s per token
+at every cap and reads about 61\,GiB per run, 93--95\% of the whole model on
+every pass (Fig.~\ref{fig:read}): the LRU failure described in
+Section~\ref{sec:background}.
+
+\textbf{madvise helps, then stops.} \code{MADV\_SEQUENTIAL} makes \code{mmap}
+1.3--1.6$\times$ faster and cuts reads to 42--50\,GiB, but beyond 50\% more
+memory barely helps.
+
+\textbf{\lp{} is fastest at every cap and the only configuration that keeps
+improving with memory}: 1,202, then 781, then 570\,ms per token. Its reads fall
+from 51.6 to 37.4 to 22.9\,GiB as more layers are pinned. It takes 32--140
+times fewer faults than \code{mmap} takes major faults (Fig.~\ref{fig:faults}).
+At 25\% it reads slightly \emph{more} than madvise (51.6 against 49.9\,GiB) and
+is still 1.5$\times$ faster, because most of its reads happen on prefetch
+threads while llama.cpp computes. It also has the lowest p99 at every cap
+(2.2--2.5\,s against 4.0--4.1\,s for \code{mmap}). Relative to its mean,
+though, its tail is wider: p99 is 2.0--3.8$\times$ its mean, against
+1.7$\times$ for \code{mmap}. The slowest token falls on a different pass in
+nearly every run, which points at the host noise rather than a pass that is
+always slow.
+
+\textbf{Memory.} \code{mmap} and madvise fill the cap with page cache. \lp{}
+peaks 50--99\,MiB below it (Fig.~\ref{fig:peak}).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{bytes_read}
+\caption{Data read from storage per run (33 forward passes). The dotted line
+is the whole model read on every pass.}
+\label{fig:read}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{faults}
+\caption{Page faults per run (log scale): major faults for mmap and madvise,
+and \lp{}'s own \code{userfaultfd} faults, which the kernel does not count as
+major.}
+\label{fig:faults}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{peak_memory}
+\caption{Peak cgroup memory (median of 10 runs). Dashed lines mark each cap.}
+\label{fig:peak}
+\end{figure}
+
+\subsection{Success criteria}
+Table~\ref{tab:success} checks the criteria from our proposal at the 50\% cap.
+The intervals are 95\% percentile-bootstrap intervals of the ratio of medians.
+\lp{} passes all three, and by a wide margin: even its slowest run beat
+\code{mmap}'s fastest by 1.75$\times$, and it was faster than madvise in all
+100 pairings of one madvise run with one \lp{} run.
+
+\begin{table}[t]
+\caption{Success criteria at the 50\% cap.}
+\label{tab:success}
+\centering
+\footnotesize
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.40\columnwidth}>{\raggedright\arraybackslash}p{0.54\columnwidth}@{}}
+\toprule
+Criterion & Result \\
+\midrule
+Mean latency $\geq$1.5$\times$ better than mmap & \textbf{Pass}: 3.03$\times$ (95\% CI 2.50--3.53) \\
+Faster than madvise & \textbf{Pass}: 2.07$\times$ (95\% CI 1.72--2.53) \\
+Peak memory under the cap & \textbf{Pass}: highest peak 905.9 of 1,003.7\,MiB; no OOM kills \\
+Distance to $\max(\text{compute}, \text{I/O})$ & 6.3$\times$ the 124\,ms bound (madvise 13.1$\times$, mmap 19.1$\times$) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Where the remaining time goes}
+\label{sec:gap}
+\lp{} is 6.3$\times$ the bound at 50\%, and the gap is not I/O. llama.cpp's
+threads wait in faults for 166\,ms per pass, 21\% of a token. The rest is CPU.
+The run keeps 3.35 of the 4 vCPUs busy and uses 2.77 CPU-seconds per pass,
+against about 0.56 for computing alone:
+\begin{itemize}
+\item \textbf{The copy.} The run spends 30.6\,s of CPU in the kernel. About
+  25\,s of that is \code{UFFDIO\_COPY}: 297,000 pages per pass at 2.55\us{}
+  each, a cost we measured in the kernel (Section~\ref{sec:trace}). The bound
+  assumes reading costs no CPU, but this copy runs on the same four vCPUs as
+  llama.cpp's four compute threads.
+\item \textbf{Contention.} User time is 61\,s per run, against 19\,s for
+  computing alone.
+\end{itemize}
+
+To test whether the threads contend, we ran \lp{} at 50\% with llama.cpp's
+\code{-t 4} and \code{-t 3}, interleaved over four rounds
+(Table~\ref{tab:threads}). With one fewer compute thread, \lp{} is
+1.36$\times$ faster, and faster in every round, even though computing alone
+gets slower. Its user time drops by 26\,s while its system time stays the same.
+So the fourth compute thread mostly competes with the pager's threads for CPU,
+most likely by spin-waiting while a sibling thread is blocked in a fault. That
+mechanism is inferred, not traced. The matrix keeps \code{-t 4} for every
+configuration so that all of them run the same command.
+
+\begin{table}[t]
+\caption{\lp{} at the 50\% cap with 4 and 3 llama.cpp threads (median of 4
+interleaved runs each), and computing alone (no cap, warm cache).}
+\label{tab:threads}
+\centering
+\footnotesize
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\code{-t} & \lp{} ms/token & user s & system s & compute ms/token \\
+\midrule
+4 & 749 & 58.8 & 31.2 & 149 \\
+3 & \textbf{552} & 32.8 & 32.7 & 164 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A tighter bound follows for any pager that copies pages in. Computing (about
+0.56 CPU-seconds per pass) plus copying (0.76), spread perfectly over 4 vCPUs,
+takes about 330\,ms per token. \lp{} reaches 552\,ms at \code{-t 3}. The rest is
+the copy competing with computation, plus extra I/O: \lp{} reads 1,161\,MiB per
+pass rather than an ideal pager's 931, because at 50\% only 697 of its 875\,MiB
+budget holds pinned layers.
+
+\subsection{The fault path in the kernel}
+\label{sec:trace}
+To see the fault path from the kernel's side without a custom kernel, we traced
+single runs with bpftrace \code{fentry}/\code{fexit} probes on the stock
+kernel, timing each fault in llama.cpp's threads from its first
+\code{handle\_mm\_fault} to the one that completes it, retries included
+(Table~\ref{tab:trace}). \code{mmap} takes about 1.7~million faults per run at
+every cap. Only 216--224 thousand of them are major. The rest count as minor
+yet still take 105--111\us{} each, because they wait for readahead started by
+another fault. \lp{} takes 266--1,142$\times$ fewer faults. Each takes longer
+(1.7--2.2\,ms), because it waits for a 4\,MiB chunk or for an in-flight
+prefetch, but the total time llama.cpp's threads spend in faults falls
+23--76$\times$. Tracing slows \code{mmap} noticeably because it pays the probe
+cost on 1.7~million faults, so we use these runs for counts and times only.
+
+\begin{table}[t]
+\caption{Faults on the model in llama.cpp's threads, traced with bpftrace (one
+run each). Time is summed over threads.}
+\label{tab:trace}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llrrr@{}}
+\toprule
+cap & config & faults & per fault & time in faults \\
+\midrule
+25\% & mmap  & 1,729,281 & 109--373\us{} & 247.2\,s \\
+     & \lp{} & 6,499     & 1.67\,ms      & 10.8\,s \\
+50\% & mmap  & 1,727,694 & 105--355\us{} & 234.9\,s \\
+     & \lp{} & 3,987     & 1.75\,ms      & 7.0\,s \\
+75\% & mmap  & 1,702,629 & 111--387\us{} & 250.1\,s \\
+     & \lp{} & 1,491     & 2.22\,ms      & 3.3\,s \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Two models, one memory budget}
+As a stretch goal, we ran two llama.cpp processes in one cgroup, capped at 25,
+50 or 75\% of both model files together. The second model is a byte-identical
+copy of the first in a separate file, so the processes share no page cache: to
+the memory system they are two different 2\,GB models, and their output can
+still be checked against the reference. Each process uses 2 threads, 4 in
+total. Each \lp{} process gets the tuned settings for half the cap, and the
+two pagers do not coordinate. We ran 5 runs per cell, all valid.
+
+\begin{table}[t]
+\caption{Two models sharing one cap: each process's mean ms/token (median of 2
+processes $\times$ 5 runs) and GiB read per run by both.}
+\label{tab:shared}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+ & \multicolumn{3}{c}{ms/token per process} & \multicolumn{3}{c}{GiB read} \\
+\cmidrule(lr){2-4}\cmidrule(l){5-7}
+cap & mmap & madvise & \lp{} & mmap & madvise & \lp{} \\
+\midrule
+25\% & 2,840 & 2,338 & \textbf{1,235} & 122.5 & 102.8 & 103.2 \\
+50\% & 2,755 & 2,446 & \textbf{1,007} & 122.4 & 113.8 & 74.8 \\
+75\% & 2,796 & 1,920 & \textbf{675}   & 120.1 & 83.0  & 45.8 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{shared_latency}
+\caption{Two models sharing one cap: each process's mean per-token latency
+(median of 10 process-runs; whiskers show the IQR).}
+\label{fig:shared}
+\end{figure}
+
+Per process, \lp{} is 2.30, 2.74 and 4.14$\times$ faster than \code{mmap} and
+1.89, 2.43 and 2.84$\times$ faster than madvise (Table~\ref{tab:shared},
+Fig.~\ref{fig:shared}). Three further results stand out:
+\begin{itemize}
+\item \textbf{The pagers do not interfere.} \lp{}'s shared runs read exactly
+  twice what one model read alone, because each pager stays inside its own
+  budget. Madvise's do interfere: at 50\% it read 113.8\,GiB against
+  2$\times$41.8 alone, 36\% more, because read-ahead for one model evicts pages
+  the other still needs.
+\item \textbf{The processes share evenly.} The faster process was at most
+  1.027$\times$ the slower under \lp{}, against up to 1.20$\times$ under madvise.
+\item \textbf{The pair serves more than one model.} At 50\% the two \lp{}
+  processes together produce 1.98~tokens/s, 1.54$\times$ the single-model rate
+  with the same memory per model. This is consistent with
+  Section~\ref{sec:gap}: with fewer compute threads per process, the copying has
+  more room. The thread counts differ, so this is not a pure measure of the
+  cost of sharing.
+\end{itemize}
+
+% ---------------------------------------------------------------------------
+\section{Limitations}
+\begin{itemize}
+\item \textbf{Scope.} We measured one model, one prompt and 32 tokens on one
+  kind of VM. Longer prompts and contexts shift the balance between compute and
+  I/O, and a growing KV cache eats into the budget.
+\item \textbf{Storage.} The host cached our disk image, so reads were far
+  faster than real flash. On slower storage, I/O would matter more: at 25\% the
+  bound is already I/O-bound.
+\item \textbf{Noise.} Host CPU contention made the main matrix's absolute
+  speeds 17--30\% pessimistic.
+\item \textbf{Model knowledge.} \lp{} reads the GGUF layout and assumes each
+  layer begins with \code{attn\_norm.weight}, which holds for Qwen2's graph in
+  llama.cpp. Other architectures need their own first weight.
+\item \textbf{Static budgets.} The budget is set by hand from the cap
+  (cap minus 125\,MiB). Going over it means an OOM kill, and two pagers sharing
+  a cgroup do not rebalance memory between them.
+\item \textbf{User-mode-only faults.} A kernel access to a missing page in the
+  region fails instead of faulting. llama.cpp never makes one, but other
+  programs might.
+\end{itemize}
+
+\section{Future work}
+\begin{itemize}
+\item \textbf{Avoid the copy.} \code{UFFDIO\_MOVE}, new in Linux 6.8, can move
+  anonymous pages into the region instead of copying them, and
+  \code{UFFDIO\_CONTINUE} on a shared-memory region could map pages read
+  straight into its page cache. Either removes the largest CPU cost found in
+  Section~\ref{sec:gap}.
+\item \textbf{Schedule for the CPU.} Leave the pager a vCPU, pin its threads,
+  or choose llama.cpp's thread count with paging in mind.
+\item \textbf{Read less.} Pin more of the budget: at 50\%, only 697 of
+  875\,MiB holds pinned layers.
+\item \textbf{Share budgets.} Let pagers in one cgroup trade memory as their
+  needs change.
+\end{itemize}
+
+\section{Related work}
+Letting applications direct memory and cache management is an old idea:
+Harty and Cheriton's external page-cache management~\cite{harty92} and Cao et
+al.'s application-controlled file caching~\cite{cao94} let programs choose what
+to evict. \lp{} applies the idea at user level to a single mapping, using
+\code{userfaultfd} on a stock kernel. Replacement policies such as
+LIRS~\cite{lirs} and ARC~\cite{arc} resist the looping access patterns that
+defeat LRU without application hints; \lp{} instead uses exact knowledge of the
+order, which with a fixed resident set approaches the optimal
+policy~\cite{belady66}. For language models, LLM in a Flash~\cite{llmflash}
+loads weights from flash on demand with model-specific techniques, while
+FlexGen~\cite{flexgen} and PowerInfer~\cite{powerinfer} schedule weights across
+GPU and CPU memory. These systems change the inference engine; \lp{} leaves it
+unchanged and works below it.
+
+\section{Conclusion}
+A model's weights are read in a known, repeating order, and a pager that knows
+that order can do much better than the kernel's general-purpose reclaim.
+\lp{} serves an unmodified llama.cpp from user space and is 2.0--4.3$\times$
+faster than plain \code{mmap} across caps from 25\% to 75\% of the model,
+1.5--2.7$\times$ faster than \code{madvise} hints, and stays inside its
+memory budget, alone or with a second model in the same budget. What remains
+is mostly the CPU cost of installing pages, which points to copy-free
+installation as the next step.
+
+\section*{Team contributions}
+Taylor built the pager and its eviction policy; Ayden built the baselines, the
+cgroup harness and the benchmarking scripts, as planned in our proposal. We ran
+the experiments together.
+
+\section*{Reproducibility}
+{\raggedright
+All code, scripts and data are in our repository:
+\begin{itemize}
+\item \code{scripts/bench/run\_matrix.sh} runs the main matrix;
+  \code{scripts/analysis/collect\_runs.py} and \code{summarize.py} produce
+  \code{results/summary.csv} and the figures.
+\item \code{scripts/analysis/check\_success.py} produces
+  Table~\ref{tab:success}.
+\item \code{scripts/bench/run\_shared.sh} and \code{summarize\_shared.py}
+  cover the two-model experiment.
+\item \code{docs/experiment-plan.md} records every measurement in more detail,
+  and \code{docs/design.md} the design decisions.
+\end{itemize}
+\par}
+
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\end{document}
