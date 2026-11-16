@@ -1,0 +1,24 @@
+Success criteria at the 50% cap (results/runs.csv: 10 valid mmap runs, 10 valid madvise runs, 10 valid layerpager runs)
+
+1. LayerPager's mean latency at least 1.5x better than plain mmap: PASS
+   mmap 2,364 ms / LayerPager 781 ms per token = 3.03x (95% CI 2.50-3.53x)
+   even LayerPager's slowest run against mmap's fastest: 1.75x
+
+2. LayerPager beats the madvise baseline: PASS
+   madvise 1,619 ms / LayerPager 781 ms per token = 2.07x (95% CI 1.72-2.53x)
+   LayerPager was faster in 100 of 100 (madvise run, LayerPager run) pairs
+
+3. LayerPager's peak memory under the limit: PASS
+   highest peak of 10 runs 905.9 MiB, limit 1,003.7 MiB (97.8 MiB to spare); 0 OOM kills
+
+4. How close LayerPager gets to max(compute, I/O) per pass
+   bound 124 ms/token: compute 124.0 ms, I/O 98.7 ms (compute-bound)
+   LayerPager 781 ms = 6.3x the bound (madvise 13.1x, mmap 19.1x)
+   waiting in faults: 166 ms per pass (21% of a token); the other 615 ms is CPU-side
+   CPU per run: user 61.3 s + system 30.6 s = 2.77 CPU-s per pass, 335% CPU of 4 vCPUs (400%)
+   llama.cpp thread counts (results/threads_ab_50.csv, LayerPager at 50%, cold cache; compute = no cap, warm cache):
+     -t 4: LayerPager 749 ms/token (user 58.8 s, system 31.2 s; 4 runs), compute only 149 ms/token (user 24.8 s)
+     -t 3: LayerPager 552 ms/token (user 32.8 s, system 32.7 s; 4 runs), compute only 164 ms/token (user 18.3 s)
+     LayerPager with -t 3 instead of 4: 1.36x faster, although compute alone is slower: the threads compete with the pager for the vCPUs
+
+All criteria pass.
