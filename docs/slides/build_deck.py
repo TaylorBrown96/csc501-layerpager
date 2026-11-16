@@ -7,14 +7,17 @@ Usage: python3 docs/slides/build_deck.py [--template docs/slides/ncstate-templat
 Needs python-pptx (pip install python-pptx). Chart data comes from
 results/summary.csv, results/shared_summary.csv and results/threads_ab_50.csv,
 and the layer sizes from results/layer_map_qwen2.5-3b.csv, so the charts match
-the report. The speaker notes are the talk's script, split between Taylor and Ayden, for a
+the report. Slide 8 embeds docs/slides/demo-50pct.mp4 (scripts/bench/record_demo.py)
+and takes its numbers from that run's recording, results/demo_50pct.cast. The speaker notes are the talk's script, split between Taylor and Ayden, for a
 10-minute slot.
 """
 import argparse
 import copy
 import csv
 import io
+import json
 import os
+import re
 import statistics as st
 import zipfile
 
@@ -66,6 +69,16 @@ def layer_sizes():
             sizes["out"] = sizes.get("out", 0) + int(r["bytes"])
     n = max(k for k in sizes if k != "out") + 1
     return [sizes[i] / 2**20 for i in range(n)] + [sizes["out"] / 2**20]
+
+
+def demo_numbers(path):
+    """tok/s and peak MiB from the summary lines of demo.sh's recording (record_demo.py)."""
+    with open(os.path.join(ROOT, path)) as f:
+        text = "".join(json.loads(line)[2] for line in f.readlines()[1:])
+    m = re.search(r"plain mmap\s+([\d.]+) tok/s\s+peak\s+(\d+) MiB", text)
+    lp = re.search(r"LayerPager\s+([\d.]+) tok/s\s+peak\s+(\d+) MiB", text)
+    return dict(mmap=float(m[1]), mmap_peak=int(m[2]), lp=float(lp[1]), lp_peak=int(lp[2]),
+                same="same generated text: yes" in text)
 
 
 def pinned_layers(n, k):
@@ -517,9 +530,8 @@ spent waiting on faults. It's the CPU. LayerPager keeps about 3.35 of the 4 CPUs
 with UFFDIO_COPY costs about 25 seconds of CPU per run, competing with llama.cpp's four compute threads.
 
 To test that, we ran llama.cpp with three threads instead of four. Computing on its own gets slower, but
-LayerPager got {lp4 / lp3:.2f} times faster, in every round. That also means the bound is optimistic for any
-pager that copies pages: counting the copy, the floor on four CPUs is about 330 milliseconds per token. So the
-next big win is a cheaper way to install pages."""))
+LayerPager got {lp4 / lp3:.2f} times faster, in every round. So the next big win is a cheaper way to install
+pages."""))
     column_chart(s, 0.4, 1.65, 5.6, 3.45, ["llama.cpp -t 4", "llama.cpp -t 3"],
                  [("LayerPager at 50% cap", [lp4, lp3], RED), ("computing alone (no cap)", [c4, c3], MUTED)],
                  "ms per token", yfmt="#,##0", name="threads A/B")
@@ -528,39 +540,35 @@ next big win is a cheaper way to install pages."""))
     stat(s, 6.3, 3.55, 3.2, f"{lp4 / lp3:.2f}×", "faster with one fewer llama.cpp thread", size=30)
 
     # 8. Demo  -- Ayden
-    s = d.slide("Demo: one real run", script("Ayden", """
-Here's one real run of our demo script, at a 50 percent cap with 16 tokens. It runs the same command twice,
-first on plain mmap and then on LayerPager, each from a cold cache, and both generate exactly the same text.
-Plain mmap managed 0.45 tokens per second and filled the whole cap. LayerPager ran at 1.80 tokens per
-second, four times faster, and peaked at 905 megabytes. The whole demo takes about a minute, so we can run it
-live if there's time at the end.
+    demo = demo_numbers("results/demo_50pct.cast")
+    ratio = demo["lp"] / demo["mmap"]
+    s = d.slide("Demo: a recorded run", script("Ayden", f"""
+[Click the video to start it. It's a real-time recording, about 70 seconds; talk over it.]
+
+This is a recording of our demo script at a 50 percent memory cap. It runs the same llama.cpp command twice,
+each from a cold cache: first on plain mmap, then on LayerPager. Watch how slowly plain mmap's words come in.
+The clock in the corner is real time, and for every token it's re-reading most of the model from disk.
+
+Now LayerPager starts, and the same sentence comes out much faster. In the summary, plain mmap ran at
+{demo['mmap']:.2f} tokens per second and used the whole cap. LayerPager ran at {demo['lp']:.2f}, about
+{ratio:.1f} times faster, peaked at {demo['lp_peak']} megabytes, and generated exactly the same text. The host
+was noisy, so this is the middle of three takes; over the full ten-run matrix the gap was three times.
 
 Taylor will wrap up.
 
-[If running live: scripts/bench/demo.sh -l 50 -n 16]"""))
+[To run it live instead: scripts/bench/demo.sh -l 50 -n 16]"""))
     text(s, 0.5, 1.75, 3.4, 3.2, [
         P(R("Same command, same 50% cap, cold cache", 16, True), after=8),
         P(R("Plain mmap first, then LayerPager", 14), bullet=True, after=6),
-        P(R("Same generated text from both", 14), bullet=True, after=6),
-        P(R("0.45 → 1.80 tokens/s, under the cap", 14), bullet=True, after=6),
-        P(R("Runs live in about a minute", 14), bullet=True),
+        P(R("Same generated text from both" if demo["same"] else "Generated text differs", 14), bullet=True, after=6),
+        P(R(f"{demo['mmap']:.2f} \u2192 {demo['lp']:.2f} tokens/s, under the cap", 14), bullet=True, after=6),
+        P(R("Real time, 70 s: click to play", 14), bullet=True),
     ])
-    term = [
-        ("$ scripts/bench/demo.sh -l 50 -n 16", WHITE),
-        ("", WHITE),
-        ("== plain mmap, cap 50% (1003 MiB) ==", RGBColor(0xBF, 0xBF, 0xBF)),
-        ("The operating system kernel is responsible", WHITE),
-        ("for managing the system's hardware ...", WHITE),
-        ("== LayerPager, cap 50% (1003 MiB) ==", RGBColor(0xBF, 0xBF, 0xBF)),
-        ("The operating system kernel is responsible", WHITE),
-        ("for managing the system's hardware ...", WHITE),
-        ("", WHITE),
-        ("plain mmap  0.45 tok/s  peak 1003 MiB", RGBColor(0xBF, 0xBF, 0xBF)),
-        ("LayerPager  1.80 tok/s  peak  905 MiB", RGBColor(0xFF, 0x8A, 0x8A)),
-        ("same generated text: yes", WHITE),
-    ]
-    box(s, 4.15, 1.75, 5.35, 3.0, fill=RGBColor(0x1E, 0x1E, 0x1E), anchor=MSO_ANCHOR.MIDDLE, margin=0.18,
-        radius=0.05, paras=[P(R(t, 12, color=c, font="Courier New")) for t, c in term], name="terminal")
+    movie = s.shapes.add_movie(os.path.join(ROOT, "docs/slides/demo-50pct.mp4"), Inches(4.15), Inches(1.75),
+                               Inches(5.35), Inches(5.35 * 9 / 16),
+                               poster_frame_image=os.path.join(ROOT, "docs/slides/demo-50pct-poster.png"),
+                               mime_type="video/mp4")
+    movie.name = "demo video"
 
     # 9. Takeaways  -- Taylor
     lo, hi = SH_lo, SH_hi
