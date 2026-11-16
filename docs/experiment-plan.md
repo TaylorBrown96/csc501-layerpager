@@ -416,3 +416,67 @@ What the plots show (medians):
   at about 42 GiB above that.
 - **Peak memory.** mmap and madvise fill the cap. LayerPager peaks at 452, 905
   and 1,419 MiB, 50-99 MiB under it.
+
+## Success criteria (#25)
+
+`scripts/analysis/check_success.py > results/success_check.txt` checks the
+criteria at 50% from `results/runs.csv`, using `results/summary.csv` for the
+bound. It exits 1 if any criterion fails. Its bootstrap is seeded, so the
+output is the same on every run.
+
+| criterion (50% cap) | result |
+|---|---|
+| mean latency at least 1.5x better than plain mmap | **PASS**: 3.03x (2,364 / 781 ms; 95% CI 2.50-3.53x). Even LayerPager's slowest run beats mmap's fastest by 1.75x. |
+| beats madvise | **PASS**: 2.07x (1,619 / 781 ms; 95% CI 1.72-2.53x). LayerPager was faster in all 100 pairings of a madvise run with a LayerPager run. |
+| peak memory under the limit | **PASS**: the highest peak of all 10 runs was 905.9 MiB against 1,003.7 MiB, with no OOM kills |
+| how close to max(compute, I/O) | 781 ms is **6.3x the 124 ms bound** (madvise 13.1x, mmap 19.1x). See below. |
+
+**Why LayerPager is 6.3x the bound.** At 50% the bound is compute (124
+ms/token); reading the 931 MiB an ideal pager would need takes only 99 ms.
+LayerPager isn't held back by I/O, though. Its time is CPU:
+- **Fault waits are a small part.** llama.cpp's threads wait in faults for
+  166 ms per pass, 21% of a token.
+- **The machine is nearly full.** The run uses 335% CPU of the 4 vCPUs'
+  400%: 2.77 CPU-seconds per pass, against about 0.56 for compute alone.
+- **System time is the copy.** The run spends 30.6 s per run in the kernel.
+  `UFFDIO_COPY` accounts for about 25 s of it: 297k pages per pass at 2.55
+  us/page (#22). The bound assumes reading is free of CPU, but this copy
+  shares the 4 vCPUs with llama.cpp's 4 compute threads.
+- **Extra user time.** Compute alone takes about 19 s of user time per run;
+  LayerPager's runs take 61 s.
+
+`scripts/bench/threads_ab.sh 4 3` (`results/threads_ab_50.csv`) tests this.
+It ran 4 interleaved rounds at 50% with llama.cpp's `-t 4` and `-t 3`, plus
+compute-only runs at each count. All runs were valid and produced the
+reference output.
+
+| | LayerPager ms/token | LayerPager user / system s | compute only ms/token |
+|---|---|---|---|
+| `-t 4` | 749 | 58.8 / 31.2 | 149 |
+| `-t 3` | **552** | 32.8 / 32.7 | 164 |
+
+With one fewer compute thread, LayerPager is **1.36x faster** (faster in all
+4 rounds), even though compute alone gets slower. Its user time drops by 26 s
+while system time stays the same. So most of the extra user time comes from
+the fourth compute thread contending with the pager's threads for the vCPUs.
+The likely mechanism is ggml's threads spin-waiting while a sibling is blocked
+in a fault or descheduled. That is inferred from the drop, not traced.
+
+The matrix keeps `-t 4` for every config, so the comparison stays the same
+command. The `-t 3` result is a finding about the pager's cost, not a change
+to the matrix.
+
+**A tighter bound for this design.** A pager that copies pages in has to pay
+for the copy on the same vCPUs. Compute (about 0.56 CPU-s per pass) plus the
+copy (0.76 CPU-s per pass), spread perfectly over 4 vCPUs, is about **330
+ms/token**. LayerPager reaches 552 ms at `-t 3` and 781 ms at `-t 4` (749 in
+the A/B) on a noisy host. The rest is the copy competing with compute, plus
+the I/O LayerPager does beyond an ideal pager: it reads 1,161 MiB per pass,
+not 931, because only 697 MiB of its 875 MiB budget is pinned layers.
+
+Ways to close the gap, for the report's future work:
+- Avoid the copy. `UFFDIO_MOVE` (new in 6.8) can move anonymous pages
+  instead of copying them, and `UFFDIO_CONTINUE` works on a shared-memory
+  page cache.
+- Leave the pager a vCPU (`-t 3`), or pin its threads.
+- Pin more of the budget, to read less per pass.
