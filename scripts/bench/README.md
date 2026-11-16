@@ -14,6 +14,7 @@ Owner: Ayden (with Taylor on experiment runs)
 | `build/libmadvise_shim.so` | baseline 2 (#8): `LD_PRELOAD` shim adding `MADV_SEQUENTIAL` + `MADV_WILLNEED` to the plain mmap. Source in `src/tools/madvise_shim.c`, built by `make` |
 | `build/libtoken_timer.so` | per-token latency (#9): `LD_PRELOAD` shim that times every forward pass and writes a CSV; `scripts/analysis/token_stats.py` turns it into mean / p99 / tokens/sec. Source in `src/tools/token_timer.c` |
 | `run_matrix.sh`    | the experiment matrix (#11): configs x limits x N cold-cache runs, one folder per run under `results/raw/`, resumable |
+| `demo.sh`          | live demo for the slides (#28): the same command under one cap on plain mmap, then LayerPager, with tokens printing as they're generated and a summary line each |
 | `run_shared.sh`    | two models sharing one memory budget (#26): two llama.cpp processes in one cgroup, each on its own copy of the model, x configs x caps (percent of both files). Collect with `scripts/analysis/summarize_shared.py --collect results/raw/shared` |
 | `threads_ab.sh`    | interleaved A/B of llama.cpp thread counts (`-t`) on one config under one cap, plus compute-only runs: shows whether a config is CPU-bound (#25). `scripts/bench/threads_ab.sh 4 3 > results/threads_ab_50.csv` |
 | `record_env.sh`    | prints what a run happened on: VM, kernel, memory, cgroup controllers, llama.cpp and repo commits, model sha256, shim builds (#23). `-q` skips the sha256 |
