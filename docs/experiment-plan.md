@@ -356,3 +356,63 @@ What this means for the results:
 - Report these numbers as measured, with this caveat. A rerun on a quiet
   night, into a separate output folder, would give better absolute numbers
   but isn't needed for #25's criteria.
+
+## Summary and plots (#24)
+
+```bash
+scripts/analysis/summarize.py     # results/runs.csv + tokens_matrix.csv -> results/summary.csv, results/plots/*.png
+scripts/analysis/summarize.py --formats png,svg   # also SVG, for the report and slides
+```
+
+It needs matplotlib (`python3-matplotlib`, now in `setup_vm.sh`). Only valid
+runs count. The script's docstring defines every column.
+
+**`results/summary.csv`** has one row per (config, cap, metric): `n`,
+`median`, `q1`, `q3`, `min`, `max`. It covers every per-run metric in
+`runs.csv`, plus:
+- `p99_pooled_ms`: the p99 over all 310 generated tokens of a cell, by the
+  same nearest rank as `token_stats.py`.
+- `bound` rows per cap: `compute_ms`, `io_ms`, the bound `mean_ms` (the larger
+  of the two) and `tok_s`.
+
+The bound uses the method from #12:
+- compute is 124.0 ms/token, the median of the 16 runs in
+  `compute_time_matrix.txt`.
+- I/O is the 1834.8 MiB of weights per token, minus (cap - 100 MiB) kept
+  resident, read at 9,893 MB/s.
+
+That gives 152 ms (I/O-bound) at 25% and 124 ms (compute-bound) at 50% and
+75%. Override with `--compute-ms` or `--bw-mbs`.
+
+**Plots** in `results/plots/`. Each point is a cell's median, with IQR
+whiskers. Each config keeps one color in every chart, and every line has a
+direct label as well as the legend.
+
+| plot | shows |
+|---|---|
+| `latency.png` | mean ms/token, with the best-case bound |
+| `p99.png` | pooled p99 ms/token |
+| `faults.png` | major faults for mmap/madvise, LayerPager's own uffd faults (log scale) |
+| `bytes_read.png` | GiB read per run, with the whole model read on every pass (64.7 GiB) |
+| `peak_memory.png` | cgroup peak, grouped bars with each cap marked |
+
+What the plots show (medians):
+- **Latency.** LayerPager is the only config that gets clearly faster as the
+  cap grows: 1,202, then 781, then 570 ms. mmap stays flat at about 2.4 s,
+  and madvise improves only a little (1,852 to 1,562 ms). LayerPager remains
+  7.9x, 6.3x and 4.6x above the bound at 25/50/75%. #25 looks at that gap.
+- **p99.** LayerPager has the lowest p99 at every cap (2,456, 2,308 and
+  2,168 ms, against about 4.0-4.1 s for mmap). Relative to its mean,
+  though, LayerPager's tail is wider: its p99 is 2.0-3.8x its mean, against
+  1.7x for mmap and 1.9-2.1x for madvise. The slowest token falls on a
+  different pass in nearly every run, so the tail is mostly the host noise
+  from #23, not a pass that is always slow.
+- **Faults.** LayerPager takes 32x, 48x and 140x fewer faults than mmap
+  takes major faults. madvise takes more major faults than mmap but reads
+  less.
+- **Bytes read.** mmap reads 93-95% of "the whole model every pass" at
+  every cap. LayerPager's reads fall with the cap (51.6, 37.4, then 22.9 GiB).
+  madvise reads less than LayerPager at 25% (49.9 against 51.6 GiB) but stays
+  at about 42 GiB above that.
+- **Peak memory.** mmap and madvise fill the cap. LayerPager peaks at 452, 905
+  and 1,419 MiB, 50-99 MiB under it.
