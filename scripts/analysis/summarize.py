@@ -57,8 +57,8 @@ NAMES = {"mmap": "mmap", "madvise": "mmap + madvise", "layerpager": "LayerPager"
 # Per-run metrics summarized, in this order (others in runs.csv are constants
 # or identifiers: limit_bytes, exit_code, started, ...).
 METRICS = ["tok_s", "e2e_tok_s", "mean_ms", "p50_ms", "p99_ms", "max_ms", "prompt_ms",
-           "wall_s", "major_faults", "minor_faults", "lp_faults", "lp_read_mib",
-           "read_mib", "peak_mib"]
+           "wall_s", "user_s", "sys_s", "cpu_pct", "major_faults", "minor_faults",
+           "lp_faults", "lp_stall_ms", "lp_read_mib", "read_mib", "peak_mib"]
 MIB = 1048576
 NON_WEIGHT_MIB = 100.0   # KV cache, compute buffers, the binary (#4, #12)
 DEFAULT_BW_MBS = 9893.0  # O_DIRECT 1M x 4 threads, median of 10 runs (#12)
