@@ -25,14 +25,13 @@ model files together. Metrics:
                             all the cell's runs (nearest rank); value in
                             `median`, n = tokens
 
-Plot in --plots: shared_latency, each process's mean ms/token vs. cap.
---paper draws it at column width without a title, for the report (#27), as in
-summarize.py.
+Plot in --plots: shared_latency (not in the report), each process's mean
+ms/token vs. cap. --paper draws it at column width without a title, as in
+summarize.py. The printed table holds the numbers in the report's Table 4.
 """
 import argparse
 import csv
 import os
-import statistics as st
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -41,14 +40,19 @@ from summarize import (AXIS, COLOR, CONFIGS, DODGE, GRID, INK, INK2, MUTED, NAME
                        SURFACE, fmt, spread)
 from token_stats import pct  # noqa: E402
 
+# Columns that go first in shared_runs.csv; the rest follow alphabetically.
+# "a_"/"b_" prefixes are the two llama.cpp processes.
 FIRST = ["config", "limit_pct", "run", "valid", "a_tok_s", "b_tok_s", "a_mean_ms", "b_mean_ms",
          "peak_mib", "limit_bytes", "read_mib", "oom_kill", "exit_code", "identical",
          "a_identical", "b_identical"]
+# Metrics measured for the whole cgroup (both processes together), not per process.
 GROUP = ["peak_mib", "read_mib", "wall_s", "user_s", "sys_s", "cpu_pct"]
 MIB = 1048576
 
 
 def collect(root, runs_path, tokens_path):
+    """Turn run_shared.sh's per-run folders into shared_runs.csv (one row per
+    run) and shared_tokens.csv (one row per forward pass of each process)."""
     rows, unfinished = [], 0
     for d, _, files in os.walk(root):
         if "metrics.txt" not in files:
@@ -94,7 +98,7 @@ def collect(root, runs_path, tokens_path):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Summarize the shared-budget runs (#26).")
+    ap = argparse.ArgumentParser(description="Summarize the two-models-one-budget runs.")
     ap.add_argument("--collect", metavar="DIR", help="read run_shared.sh's runs from DIR first")
     ap.add_argument("--runs", default="results/shared_runs.csv")
     ap.add_argument("--tokens", default="results/shared_tokens.csv")
@@ -117,6 +121,7 @@ def main():
     limits = sorted({l for _, l in cells})
     cap_mib = {int(r["limit_pct"]): int(r["limit_bytes"]) / MIB for r in valid}
 
+    # Per-cell metrics. f(k): one value per run; both(k): two per run (a and b).
     summary = {}
     for (c, l), rs in cells.items():
         f = lambda k: [float(r[k]) for r in rs if r.get(k)]
@@ -135,6 +140,7 @@ def main():
             if v:
                 summary[(c, l, k)] = spread(v)
 
+    # Pooled p99 over every generated token of both processes in the cell.
     if os.path.exists(a.tokens):
         keep = {(r["config"], r["limit_pct"], r["run"]) for r in valid}
         gen = {}
@@ -145,6 +151,7 @@ def main():
         for (c, l), lat in gen.items():
             summary[(c, l, "p99_pooled_ms")] = {"n": len(lat), "median": pct(sorted(lat), 99)}
 
+    # Write shared_summary.csv, then print the table.
     order = {c: i for i, c in enumerate(CONFIGS)}
     mnames = ["proc_tok_s", "proc_mean_ms", "slower_tok_s", "total_tok_s", "imbalance",
               "p99_pooled_ms", "proc_lp_stall_ms"] + GROUP
@@ -173,6 +180,7 @@ def main():
 
 
 def plot(a, summary, limits, cap_mib, cells):
+    """Draw shared_latency, in the same style as summarize.py's figures."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -218,6 +226,7 @@ def plot(a, summary, limits, cap_mib, cells):
         return fig, ax, legend_y
 
     def lines(ax, metric, labels, handles):
+        """One line per config (median, IQR whiskers); returns the highest q3, for the y limit."""
         top = 0
         for c in CONFIGS:
             pts = [(l, summary[(c, l, metric)]) for l in limits if (c, l, metric) in summary]
@@ -235,6 +244,8 @@ def plot(a, summary, limits, cap_mib, cells):
         return top
 
     def finish(fig, ax, legend_y, labels, handles, name):
+        """Name each line at its right end (nudged apart so none overlap), add
+        the legend, and save one file per format."""
         fig.canvas.draw()
         x_px = ax.transData.transform((limits[-1] + (4 if paper else 2.5), 0))[0]
         pts = sorted((ax.transData.transform((limits[-1], y))[1], t) for y, t in labels)

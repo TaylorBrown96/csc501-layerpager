@@ -1,3 +1,17 @@
+# LayerPager build.
+#
+#   make            the pager (build/liblayerpager.so), the baselines' shims,
+#                   the measurement tools and the component tests, into build/
+#                   (needs llama.cpp's headers: run scripts/env/build_llama.sh first)
+#   make figures        regenerate the summary CSVs, the success check and every
+#                       plot (results/plots/, docs/report/figures/) from the
+#                       committed results; no VM or model needed
+#   make design-figure  the report's Figure 1 (docs/report/figure1_design.pdf, LaTeX)
+#   make slides         docs/slides/LayerPager.pptx
+#   make clean          remove build/
+#
+# figures/design-figure/slides need scripts/env/setup_docs.sh (LaTeX, and .venv/).
+
 CC      ?= gcc
 CFLAGS  ?= -O2 -g -Wall -Wextra -std=gnu11
 LDFLAGS ?= -pthread
@@ -70,3 +84,22 @@ clean:
 all: $(BUILD)/mmap_trace.so
 $(BUILD)/mmap_trace.so: src/tools/mmap_trace.c | $(BUILD)
 	$(CC) $(CFLAGS) -shared -fPIC -o $@ $< -ldl
+
+# ---------------------------------------------------------------- figures, report, slides
+# Python from .venv/ (scripts/env/setup_docs.sh) if it exists, else the system's.
+PYTHON ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
+.PHONY: figures design-figure slides
+
+# The report's Figures 2-3 and Tables 1, 2 and 4 (plus extra plots), from the committed results.
+figures:
+	$(PYTHON) scripts/analysis/summarize.py
+	$(PYTHON) scripts/analysis/summarize.py --paper --formats pdf --plots docs/report/figures
+	$(PYTHON) scripts/analysis/summarize_shared.py
+	$(PYTHON) scripts/analysis/summarize_shared.py --paper --formats pdf --plots docs/report/figures
+	$(PYTHON) scripts/analysis/check_success.py > results/success_check.txt
+
+design-figure:
+	cd docs/report && latexmk -pdf figure1_design.tex
+
+slides:
+	$(PYTHON) docs/slides/build_deck.py
