@@ -18,8 +18,8 @@ The charts are native PowerPoint charts filled from `results/summary.csv`,
 there, not in the deck.
 
 ```bash
-pip install python-pptx            # in a venv on Ubuntu 24.04
-python3 docs/slides/build_deck.py  # writes docs/slides/LayerPager.pptx
+bash scripts/env/setup_docs.sh     # once: python-pptx etc. into .venv/
+make slides                        # writes docs/slides/LayerPager.pptx
 ```
 
 Small wording or layout changes can also be made directly in PowerPoint; the
@@ -50,8 +50,7 @@ pseudo-terminal, saves the output with its timing, and replays that into
 1280x720 frames. Rendering the committed recording again gives the same file:
 
 ```bash
-pip install pyte imageio-ffmpeg pillow
-scripts/bench/record_demo.py render results/demo_50pct.cast docs/slides/demo-50pct.mp4
+.venv/bin/python scripts/bench/record_demo.py render results/demo_50pct.cast docs/slides/demo-50pct.mp4
 ```
 
 To run the demo live instead (about a minute), use the command above after the

@@ -32,13 +32,14 @@ results/summary.csv has one row per (config, limit_pct, metric):
   Weights per token: the 36 layers plus output and output_norm, from
   results/layer_map_qwen2.5-3b.csv.
 
-Plots (results/plots/, one file per format):
-  latency      mean ms/token vs. cap, with the bound line
-  p99          pooled p99 ms/token vs. cap
-  faults       major faults for mmap/madvise; LayerPager's own userfaultfd
-               faults (major_faults doesn't count them, #10). Log scale.
-  bytes_read   GiB read per run, with the whole-model-every-pass line
-  peak_memory  cgroup peak vs. cap, with the cap line
+Plots (results/plots/, one file per format), with their figure in the report:
+  latency      Figure 2  mean ms/token vs. cap, with the bound line
+  bytes_read   Figure 3  GiB read per run, with the whole-model-every-pass line
+  faults       (extra)   major faults for mmap/madvise; LayerPager's own
+                         userfaultfd faults (major_faults doesn't count them,
+                         #10). Log scale.
+  peak_memory  (extra)   cgroup peak vs. cap, with the cap line
+  p99          (extra)   pooled p99 ms/token vs. cap
 Each point is the median of the cell's runs; whiskers are the IQR.
 --paper draws them for a two-column paper instead (#27): 3.4 x 2.5 in, no
 title or subtitle (the caption says it), smaller type. For the report:
@@ -66,16 +67,17 @@ MIB = 1048576
 NON_WEIGHT_MIB = 100.0   # KV cache, compute buffers, the binary (#4, #12)
 DEFAULT_BW_MBS = 9893.0  # O_DIRECT 1M x 4 threads, median of 10 runs (#12)
 
-# Chart colors: the dataviz reference palette's first three categorical slots,
-# which validate as a set in light mode (all pairs). One per config, the same
-# in every chart; LayerPager, the subject, takes slot 1.
+# Chart colors: one per config, the same in every figure (blue, orange, green
+# stay distinguishable from each other, including for common color-vision
+# deficiencies). summarize_shared.py imports these so its figure matches.
 COLOR = {"layerpager": "#2a78d6", "mmap": "#eb6834", "madvise": "#1baf7a"}
-SURFACE, INK, INK2, MUTED = "#fcfcfb", "#0b0b0b", "#52514e", "#898781"
+SURFACE, INK, INK2, MUTED = "#fcfcfb", "#0b0b0b", "#52514e", "#898781"   # background, text, labels, ticks
 GRID, AXIS = "#e1e0d9", "#c3c2b7"
 DODGE = {"mmap": -1.0, "madvise": 0.0, "layerpager": 1.0}  # x offset, so equal values don't hide
 
 
 def fmt(v):
+    """A number for the CSV: integers without '.0', others to 3 decimals, NaN/None blank."""
     if v is None or (isinstance(v, float) and math.isnan(v)):
         return ""
     if float(v).is_integer():
@@ -84,6 +86,7 @@ def fmt(v):
 
 
 def spread(vals):
+    """n, median, quartiles, min and max of a list of numbers."""
     s = sorted(vals)
     if len(s) >= 2:
         q1, _, q3 = st.quantiles(s, n=4, method="inclusive")
@@ -129,6 +132,7 @@ def main():
     ap.add_argument("--bw-mbs", type=float, default=DEFAULT_BW_MBS, help="read bandwidth, MB/s (10^6)")
     a = ap.parse_args()
 
+    # Group the valid runs into cells, one per (config, cap).
     runs = read_csv(a.runs)
     valid = [r for r in runs if r.get("valid") == "yes"]
     if len(valid) < len(runs):
@@ -149,7 +153,8 @@ def main():
             if vals:
                 summary[(c, l, m)] = spread(vals)
 
-    # Pooled p99 and passes per run, from every pass
+    # Pooled p99 (over all generated tokens of a cell's runs) and the number of
+    # forward passes per run (for the "whole model every pass" line).
     passes_per_run = None
     if a.tokens:
         toks = read_csv(a.tokens)
@@ -166,7 +171,9 @@ def main():
             summary[(c, l, "p99_pooled_ms")] = {"n": len(lat), "median": pct(sorted(lat), 99)}
         passes_per_run = st.median(npass.values()) if npass else None
 
-    # Best-case bound
+    # Best-case bound: an ideal pager keeps (cap - 100 MiB) of weights and reads
+    # the rest each token at full disk bandwidth; a token can't be faster than
+    # the slower of that read and the compute itself.
     if a.compute_ms is not None:
         compute_ms, compute_src = a.compute_ms, "--compute-ms"
     else:
@@ -194,6 +201,7 @@ def main():
 
 
 def write_summary(path, summary):
+    """Write results/summary.csv, rows ordered by config, cap, then metric."""
     order = {c: i for i, c in enumerate(CONFIGS + ["bound"])}
     morder = {m: i for i, m in enumerate(METRICS + ["p99_pooled_ms", "compute_ms", "io_ms"])}
     keys = sorted(summary, key=lambda k: (order.get(k[0], 99), k[1], morder.get(k[2], 99)))
@@ -207,6 +215,7 @@ def write_summary(path, summary):
 
 
 def print_table(summary, limits):
+    """Print the medians as a table (the numbers in the report's Table 1)."""
     g = lambda c, l, m: summary.get((c, l, m), {}).get("median", float("nan"))
     print(f"{'cap':>4} {'config':<11} {'tok/s':>6} {'mean ms':>8} {'p99 ms':>7} {'GiB read':>9} {'peak MiB':>9}")
     for l in limits:
@@ -221,6 +230,10 @@ def print_table(summary, limits):
 # ---------------------------------------------------------------- plots
 
 def plot_all(a, summary, limits, cap_mib, bound, model_bytes, passes):
+    """Draw the five figures. The helpers below are shared by all of them:
+    figure() makes the canvas, series()/draw() plot one line per config with
+    IQR whiskers, reference() adds a dashed/dotted reference line,
+    direct_labels() names each line at its right end, save() writes the files."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -260,6 +273,7 @@ def plot_all(a, summary, limits, cap_mib, bound, model_bytes, passes):
         return out
 
     def figure(title, subtitle):
+        """A blank figure: column-sized for the paper, or with a title for results/plots/."""
         if paper:   # the caption carries the title and subtitle
             fig = plt.figure(figsize=(3.4, 2.5), dpi=300)
             ax = fig.add_axes([0.18, 0.2, 0.56, 0.6])
@@ -280,12 +294,14 @@ def plot_all(a, summary, limits, cap_mib, bound, model_bytes, passes):
         return fig, ax
 
     def line_axes(ax, ylabel):
+        """x axis = the caps (with their MiB), plus the y label."""
         ax.set_ylabel(ylabel)
         ax.set_xticks(limits)
         ax.set_xticklabels(ticks)
         ax.set_xlim(limits[0] - 8, limits[-1] + 8)
 
     def draw(ax, ser, labels, handles):
+        """One line per config: medians as dots, the IQR as whiskers."""
         for c, name, xs, med, q1, q3 in ser:
             err = [[m - lo for m, lo in zip(med, q1)], [hi - m for m, hi in zip(med, q3)]]
             ax.errorbar(xs, med, yerr=err, color=COLOR[c], linewidth=2, elinewidth=1.4, capsize=0,
@@ -295,6 +311,7 @@ def plot_all(a, summary, limits, cap_mib, bound, model_bytes, passes):
                                   markeredgecolor=SURFACE, markeredgewidth=1.2, label=name))
 
     def reference(ax, ys, text, labels, handles, style="--"):
+        """A gray reference line (the bound, or the whole model per pass)."""
         ax.plot(limits, ys, linestyle=style, color=MUTED, linewidth=1.4, zorder=2)
         labels.append((ys[-1], text))
         handles.append(Line2D([], [], linestyle=style, color=MUTED, linewidth=1.4, label=text))
@@ -320,6 +337,7 @@ def plot_all(a, summary, limits, cap_mib, bound, model_bytes, passes):
             ax.text(xd, yd, t, color=INK2, fontsize=fs, va="center", ha="left", clip_on=False)
 
     def save(fig, name, handles):
+        """Add the legend and write <plots>/<name>.<format> for each format."""
         fig.legend(handles=handles, loc="upper left", bbox_to_anchor=(0.015, fig._legend_y),
                    ncol=2 if paper else len(handles), frameon=False, fontsize=fs, handlelength=1.8,
                    columnspacing=1.2, labelcolor=INK2)
@@ -329,7 +347,7 @@ def plot_all(a, summary, limits, cap_mib, bound, model_bytes, passes):
             print(f"wrote {path}", file=sys.stderr)
         plt.close(fig)
 
-    # 1. Mean latency, with the bound
+    # 1. Mean latency, with the bound (report Figure 2)
     fig, ax = figure("Mean per-token latency vs. memory cap", sub)
     line_axes(ax, "mean latency per token (ms)")
     labels, handles = [], []
@@ -348,8 +366,8 @@ def plot_all(a, summary, limits, cap_mib, bound, model_bytes, passes):
     direct_labels(fig, ax, labels)
     save(fig, "latency", handles)
 
-    # 2. Pooled p99
-    ser = series("p99_pooled_ms")
+    # 2. Pooled p99 (not in the report)
+    ser =series("p99_pooled_ms")
     if ser:
         n_tok = max(s["n"] for k, s in summary.items() if k[2] == "p99_pooled_ms")
         fig, ax = figure("p99 per-token latency vs. memory cap",
@@ -362,8 +380,8 @@ def plot_all(a, summary, limits, cap_mib, bound, model_bytes, passes):
         direct_labels(fig, ax, labels)
         save(fig, "p99", handles)
 
-    # 3. Faults (log): major faults, but LayerPager's own fault count
-    ser = series("major_faults", alt={"layerpager": "lp_faults"},
+    # 3. Faults (log): major faults, but LayerPager's own fault count (not in the report)
+    ser =series("major_faults", alt={"layerpager": "lp_faults"},
                  names=dict(NAMES, layerpager="LayerPager (uffd)"))
     fig, ax = figure("Page faults per run vs. memory cap",
                      "Major faults for mmap and madvise. For LayerPager, its own userfaultfd (uffd) faults,\n"
@@ -378,7 +396,7 @@ def plot_all(a, summary, limits, cap_mib, bound, model_bytes, passes):
     direct_labels(fig, ax, labels)
     save(fig, "faults", handles)
 
-    # 4. Bytes read, with the whole model every pass
+    # 4. Bytes read, with the whole model every pass (report Figure 3)
     subtitle = sub
     if passes:
         subtitle += f"\nDotted: the whole {model_bytes / 2**30:.2f} GiB model read on each of the {passes:.0f} passes."
@@ -397,8 +415,8 @@ def plot_all(a, summary, limits, cap_mib, bound, model_bytes, passes):
     direct_labels(fig, ax, labels)
     save(fig, "bytes_read", handles)
 
-    # 5. Peak memory: grouped bars (mmap and madvise fill the cap exactly, so
-    # lines would hide each other), with the cap across each group.
+    # 5. Peak memory (not in the report): grouped bars (mmap and madvise fill
+    # the cap exactly, so lines would hide each other), with the cap across each group.
     fig, ax = figure("Peak memory (cgroup) vs. memory cap",
                      f"Median of {n_runs} cold-cache runs; whiskers show the interquartile range.")
     ax.set_ylabel("peak memory (MiB)")
