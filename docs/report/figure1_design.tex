@@ -1,0 +1,45 @@
+% Figure 1 of the report: LayerPager's structure.
+% Build: cd docs/report && latexmk -pdf figure1_design.tex   (or: make design-figure)
+% Writes figure1_design.pdf, cropped to the drawing, for placing in the report.
+\documentclass[border=4pt]{standalone}
+\usepackage[T1]{fontenc}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,calc}
+\newcommand{\code}[1]{\texttt{#1}}
+
+\begin{document}
+\begin{tikzpicture}[
+  font=\small,
+  box/.style={draw=black!60, rounded corners=2pt, align=center, inner sep=4pt, minimum height=9mm},
+  arr/.style={-{Stealth[length=2mm]}, semithick, draw=black!75},
+  lab/.style={font=\scriptsize, text=black!80, align=center, inner sep=1.5pt},
+]
+% Boxes: llama.cpp and the shim on top, the region, the pager's three parts, the file.
+\node[box, fill=blue!7, minimum width=40mm] (llama) at (0.4,0)
+  {llama.cpp (unmodified)\\4 compute threads};
+\node[box, fill=black!4, minimum width=40mm] (shim) at (11.6,0)
+  {\code{LD\_PRELOAD} shim: \code{mmap} of\\the model returns the region};
+\node[box, fill=orange!8, minimum width=152mm] (region) at (6,-2.2)
+  {Model region: anonymous memory registered with \code{userfaultfd}, same size and offsets as the GGUF file};
+\node[box, fill=green!7, minimum width=32mm] (handler) at (0.4,-4.9)
+  {Fault handler\\thread};
+\node[box, fill=green!7, minimum width=44mm] (policy) at (6,-4.9)
+  {Policy: tripwires, resident set\\(pinned / streamed), budget};
+\node[box, fill=green!7, minimum width=32mm] (workers) at (11.6,-4.9)
+  {3 prefetch\\workers};
+\node[box, fill=black!4, minimum width=64mm] (file) at (6,-7.0)
+  {GGUF file on disk, read with \code{O\_DIRECT} in 4\,MiB chunks};
+
+% Arrows between them.
+\draw[arr] (llama.south) -- node[lab, right] {loads weights} (llama.south |- region.north);
+\draw[arr] (shim.south) -- node[lab, left] {region} (shim.south |- region.north);
+\draw[arr] ($(region.south -| handler.north)+(-0.8,0)$) -- node[lab, left] {fault} ($(handler.north)+(-0.8,0)$);
+\draw[arr] ($(handler.north)+(0.8,0)$) -- node[lab, right] {\code{UFFDIO\_COPY}} ($(region.south -| handler.north)+(0.8,0)$);
+\draw[arr] (handler.east) -- node[lab, above] {entered\\unit $u$} (policy.west);
+\draw[arr] (policy.east) -- node[lab, above] {queue next\\unit} (workers.west);
+\draw[arr] (policy.north) -- node[lab, right] {evict the streamed unit just left\\(\code{MADV\_DONTNEED})} (policy.north |- region.south);
+\draw[arr] (workers.north) -- node[lab, left] {\code{UFFDIO\_COPY}} (workers.north |- region.south);
+\draw[arr] (file.west) -| node[lab, pos=0.75, left] {reads} (handler.south);
+\draw[arr] (file.east) -| node[lab, pos=0.75, right] {reads} (workers.south);
+\end{tikzpicture}
+\end{document}

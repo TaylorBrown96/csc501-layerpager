@@ -1,0 +1,8 @@
+# Python packages for the analysis, figures, slides and demo video.
+# Not needed to build or run LayerPager itself.
+# Installed into .venv/ by scripts/env/setup_docs.sh (or: pip install -r requirements.txt).
+matplotlib>=3.6       # figures (scripts/analysis/summarize*.py)
+python-pptx>=1.0      # slides (docs/slides/build_deck.py)
+pyte>=0.8             # demo video: terminal emulator (scripts/bench/record_demo.py)
+imageio-ffmpeg>=0.4   # demo video: bundled ffmpeg
+pillow>=10            # demo video: drawing frames

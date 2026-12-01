@@ -1,15 +1,27 @@
 #!/usr/bin/env python3
-"""Build the final presentation (#28) on the NC State 16:9 template.
+"""Build the final presentation (docs/slides/LayerPager.pptx) on the NC State
+16:9 template.
 
-Usage: python3 docs/slides/build_deck.py [--template docs/slides/ncstate-template.potx]
-                                         [--out docs/slides/LayerPager.pptx]
+Usage:
+  python3 docs/slides/build_deck.py [--template docs/slides/ncstate-template.potx]
+                                    [--out docs/slides/LayerPager.pptx]
+  (or: make slides)
 
-Needs python-pptx (pip install python-pptx). Chart data comes from
-results/summary.csv, results/shared_summary.csv and results/threads_ab_50.csv,
-and the layer sizes from results/layer_map_qwen2.5-3b.csv, so the charts match
-the report. Slide 8 embeds docs/slides/demo-50pct.mp4 (scripts/bench/record_demo.py)
-and takes its numbers from that run's recording, results/demo_50pct.cast. The speaker notes are the talk's script, split between Taylor and Ayden, for a
-10-minute slot.
+Needs python-pptx (scripts/env/setup_docs.sh installs it into .venv/).
+
+Where each slide's content comes from:
+  charts and numbers  results/summary.csv, results/shared_summary.csv and
+                      results/threads_ab_50.csv, so they match the report
+  layer strip (s. 4)  results/layer_map_qwen2.5-3b.csv (layer sizes, to scale)
+  demo (s. 8)         embeds docs/slides/demo-50pct.mp4 and reads its numbers
+                      from that run's recording, results/demo_50pct.cast
+                      (both made by scripts/bench/record_demo.py)
+  speaker notes       the talk's script, written inline below, split between
+                      Taylor and Ayden for a 10-minute slot
+
+File layout: data loaders, then small drawing helpers (text boxes, boxes,
+arrows, charts), then build(), which draws the nine slides in order. All
+positions are in inches on the template's 10 x 5.625 in slide.
 """
 import argparse
 import copy
@@ -29,9 +41,12 @@ from pptx.enum.dml import MSO_LINE_DASH_STYLE
 from pptx.enum.shapes import MSO_CONNECTOR, MSO_SHAPE, PP_PLACEHOLDER
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.oxml.ns import qn
-from pptx.util import Emu, Inches, Pt
+from pptx.util import Inches, Pt
 
+# Repo root, so the script works from any working directory.
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+
+# Colors and type. Every slide uses these, so the deck looks consistent.
 FONT = "Arial"
 RED = RGBColor(0xCC, 0x00, 0x00)        # NC State Wolfpack Red, the template's bar
 INK = RGBColor(0x26, 0x26, 0x26)
@@ -50,11 +65,14 @@ NAMES = {"mmap": "plain mmap", "madvise": "mmap + madvise", "layerpager": "Layer
 # ------------------------------------------------------------------ data
 
 def read_csv(path):
+    """Rows of a CSV under the repo root, as dicts."""
     with open(os.path.join(ROOT, path), newline="") as f:
         return list(csv.DictReader(f))
 
 
 def summary(path):
+    """A summary CSV (summarize.py / summarize_shared.py) as
+    {(config, cap %, metric): median}, e.g. S[("layerpager", 50, "mean_ms")]."""
     return {(r["config"], int(r["limit_pct"]), r["metric"]): float(r["median"])
             for r in read_csv(path) if r["median"]}
 
@@ -73,6 +91,8 @@ def layer_sizes():
 
 def demo_numbers(path):
     """tok/s and peak MiB from the summary lines of demo.sh's recording (record_demo.py)."""
+    # An asciicast file is a JSON header line, then one [time, "o", text]
+    # event per line; join the text and pull out demo.sh's summary lines.
     with open(os.path.join(ROOT, path)) as f:
         text = "".join(json.loads(line)[2] for line in f.readlines()[1:])
     m = re.search(r"plain mmap\s+([\d.]+) tok/s\s+peak\s+(\d+) MiB", text)
@@ -87,16 +107,24 @@ def pinned_layers(n, k):
 
 
 # ------------------------------------------------------------------ drawing
+#
+# Text is described as data and drawn by fill_frame():
+#   R(...)  one run of text with its style
+#   P(...)  a paragraph made of runs
+# e.g. [P(R("bold ", bold=True), R("plain"))] is one paragraph, two styles.
 
 def R(text, size=16, bold=False, color=INK, italic=False, font=FONT):
+    """One styled run of text (size in points)."""
     return dict(text=text, size=size, bold=bold, color=color, italic=italic, font=font)
 
 
 def P(*runs, align=PP_ALIGN.LEFT, after=0, bullet=False):
+    """One paragraph: its runs, alignment, space after (pt) and an optional bullet."""
     return dict(runs=runs, align=align, after=after, bullet=bullet)
 
 
 def fill_frame(tf, paras, anchor=MSO_ANCHOR.TOP, margin=0.0):
+    """Write paragraphs built with P()/R() into a text frame."""
     tf.word_wrap = True
     tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = Inches(margin)
     tf.vertical_anchor = anchor
@@ -106,6 +134,8 @@ def fill_frame(tf, paras, anchor=MSO_ANCHOR.TOP, margin=0.0):
         if p["after"]:
             para.space_after = Pt(p["after"])
         if p["bullet"]:
+            # python-pptx has no bullet API, so set a hanging indent and a
+            # bullet character in the paragraph's XML directly.
             pPr = para._p.get_or_add_pPr()
             pPr.set("marL", str(Inches(0.22)))
             pPr.set("indent", str(-Inches(0.22)))
@@ -120,6 +150,7 @@ def fill_frame(tf, paras, anchor=MSO_ANCHOR.TOP, margin=0.0):
 
 
 def text(slide, x, y, w, h, paras, anchor=MSO_ANCHOR.TOP, name=None):
+    """A borderless text box at (x, y), w x h inches."""
     tb = slide.shapes.add_textbox(Inches(x), Inches(y), Inches(w), Inches(h))
     if name:
         tb.name = name
@@ -137,6 +168,7 @@ def plain(shape):
 
 def box(slide, x, y, w, h, fill=CARD, line=None, paras=None, anchor=MSO_ANCHOR.MIDDLE,
         shape=MSO_SHAPE.ROUNDED_RECTANGLE, radius=0.12, margin=0.1, name=None):
+    """A filled shape (rounded rectangle by default), optionally outlined and with text."""
     s = slide.shapes.add_shape(shape, Inches(x), Inches(y), Inches(w), Inches(h))
     if name:
         s.name = name
@@ -156,6 +188,7 @@ def box(slide, x, y, w, h, fill=CARD, line=None, paras=None, anchor=MSO_ANCHOR.M
 
 
 def arrow(slide, x1, y1, x2, y2, color=INK2, width=1.5, head=True):
+    """A straight line from (x1, y1) to (x2, y2), with an arrowhead at the end."""
     c = slide.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(x1), Inches(y1), Inches(x2), Inches(y2))
     c.line.color.rgb = color
     c.line.width = Pt(width)
@@ -167,6 +200,7 @@ def arrow(slide, x1, y1, x2, y2, color=INK2, width=1.5, head=True):
 
 
 def stat(slide, x, y, w, number, label, size=40, label_size=14, color=RED):
+    """A big headline number with a one-line label under it."""
     text(slide, x, y, w, 0.75, [P(R(number, size, True, color))], anchor=MSO_ANCHOR.BOTTOM)
     text(slide, x, y + 0.8, w, 0.8, [P(R(label, label_size, color=INK2))])
 
@@ -184,6 +218,8 @@ def script(speaker, body):
 
 
 def style_chart(ch, ytitle=None, xtitle=None, yfmt="#,##0", legend=True):
+    """Shared chart style: no title (the slide title says it), light gridlines,
+    legend at the bottom, axis titles in gray."""
     ch.has_title = False
     ch.font.name = FONT
     ch.font.size = Pt(12)
@@ -214,7 +250,8 @@ def style_chart(ch, ytitle=None, xtitle=None, yfmt="#,##0", legend=True):
 
 
 def line_chart(slide, x, y, w, h, cats, series, ytitle, xtitle, yfmt="#,##0", name=None):
-    """series: [(label, values, color, dict(dash, labels, marker))]."""
+    """A native (editable) PowerPoint line chart.
+    series: [(label, values, color, dict(dash, labels, marker))]."""
     cd = CategoryChartData()
     cd.categories = cats
     for label, vals, *_ in series:
@@ -251,6 +288,9 @@ def line_chart(slide, x, y, w, h, cats, series, ytitle, xtitle, yfmt="#,##0", na
 
 
 def column_chart(slide, x, y, w, h, cats, series, ytitle, xtitle=None, yfmt="0.0", name=None, legend=True):
+    """A native clustered column chart with value labels on the bars.
+    series: [(label, values, color)]. yfmt formats the bar labels; the axis
+    always uses whole numbers."""
     cd = CategoryChartData()
     cd.categories = cats
     for label, vals, _ in series:
@@ -293,6 +333,9 @@ def open_template(path):
 
 
 class Deck:
+    """Adds content slides on the template's layouts, each with a title, the
+    slide number and its speaker notes."""
+
     def __init__(self, prs):
         self.prs = prs
         self.layouts = {l.name: l for l in prs.slide_layouts}
@@ -326,16 +369,18 @@ def strip(slide, y, sizes, fills, lines, h=0.42, x0=0.5, width=9.0, gap=0.025):
 
 
 def build(template, out):
+    """Draw all nine slides and save the deck to `out`."""
     prs = open_template(template)
     prs.core_properties.title = "LayerPager: Predictive User-Space Paging for Memory-Constrained CPU Inference"
     prs.core_properties.author = "Taylor J. Brown, Ayden P. Franklin"
     d = Deck(prs)
 
+    # Results the slides quote. S = single-model matrix, SH = two models sharing a cap.
     S = summary("results/summary.csv")
     SH = summary("results/shared_summary.csv")
     caps = [25, 50, 75]
     cap_labels = ["25%", "50%", "75%"]
-    sizes = layer_sizes()
+    sizes = layer_sizes()       # MiB per layer, plus the output layer last
     n_layers = len(sizes) - 1
 
     # 1. Title (the template's own first slide)  -- Taylor
@@ -355,6 +400,10 @@ language model its weights when the model doesn't fit in memory. I'll explain th
 works, and then Ayden will show how we tested it and what we found.""")
 
     # 2. The problem  -- Taylor
+    # Left: mmap's tok/s with no cap and under each cap. Right: two headline numbers.
+    # These four tok/s values are from docs/experiment-plan.md, "First-week
+    # check: plain mmap under a cap" (the uncapped run is not part of the
+    # matrix, so it isn't in summary.csv).
     s = d.slide("mmap falls apart under a cap", script("Taylor", """
 The usual way to run a model that's bigger than your memory is to memory-map the weight file and let the
 kernel page it in, which is what llama.cpp does. With no memory limit, our 3-billion-parameter model
@@ -368,7 +417,7 @@ generate 32 tokens, llama.cpp reads about 61 gigabytes from disk: the whole mode
                       [("tokens/s", [8.12, 0.58, 0.60, 0.59], SERIES["mmap"])],
                       "tokens per second", "memory cap (share of the model)", yfmt="0.0", legend=False,
                       name="mmap under a cap")
-    pt = ch.plots[0].series[0].points[0]
+    pt = ch.plots[0].series[0].points[0]    # gray out the "no cap" bar: it's the reference
     pt.format.fill.solid()
     pt.format.fill.fore_color.rgb = MUTED
     stat(s, 6.1, 1.6, 3.4, "14× slower", "8.1 → 0.6 tokens/s with a cap of 25, 50 or 75% of the model", size=34)
@@ -385,6 +434,9 @@ llama.cpp touches a missing page, the fault comes to our handler thread instead 
 it with UFFDIO_COPY. On top of that, a policy decides what stays in memory, and three prefetch workers load
 the next layer while the model is still computing the current one. It all runs in user space: no root, no
 kernel changes."""))
+    # Architecture diagram, top to bottom: llama.cpp and the shim, the model
+    # region, the pager's three parts, the file on disk. Our parts are red,
+    # existing ones gray.
     ours = dict(fill=TINT, line=RED)
     theirs = dict(fill=CARD, line=MUTED)
     box(s, 0.6, 1.72, 3.0, 0.55, **theirs, paras=[P(R("llama.cpp (unmodified)", 13, True), align=PP_ALIGN.CENTER)])
@@ -398,6 +450,7 @@ kernel changes."""))
     box(s, 7.1, 3.55, 2.3, 0.55, **ours, paras=[P(R("3 prefetch workers", 13, True), align=PP_ALIGN.CENTER)])
     box(s, 0.6, 4.5, 8.8, 0.45, **theirs, paras=[P(
         R("GGUF file on disk: O_DIRECT reads, 4 MiB chunks", 13, True), align=PP_ALIGN.CENTER)])
+    # Arrows and their labels between the boxes above.
     arrow(s, 2.1, 2.27, 2.1, 2.62)
     text(s, 2.2, 2.3, 1.5, 0.3, [P(R("loads", 11, color=INK2))])
     arrow(s, 7.9, 2.27, 7.9, 2.62)
@@ -418,6 +471,8 @@ kernel changes."""))
     text(s, 7.35, 4.18, 0.8, 0.3, [P(R("reads", 11, color=INK2), align=PP_ALIGN.RIGHT)])
 
     # 4. Tripwires and the pinned set  -- Taylor
+    # A strip of every layer drawn to scale, pinned ones in red, a tripwire
+    # marker above each. 10 pinned layers is what fits at the 50% cap.
     pin = pinned_layers(n_layers, 10)
     pinned_mib = sum(sizes[i] for i in pin) + sizes[-1]
     s = d.slide("Tripwires and a pinned set", script("Taylor", f"""
@@ -435,7 +490,7 @@ Now Ayden will show how we tested it."""))
     fills = [RED if (i in pin or i == n_layers) else CARD for i in range(len(sizes))]
     lines = [RED if (i in pin or i == n_layers) else MUTED for i in range(len(sizes))]
     xs = strip(s, 2.0, sizes, fills, lines)
-    for x, w in xs:
+    for x, w in xs:     # tripwire marker: a small downward triangle over each unit
         tri = s.shapes.add_shape(MSO_SHAPE.ISOSCELES_TRIANGLE, Inches(x + w / 2 - 0.06), Inches(1.83),
                                  Inches(0.12), Inches(0.12))
         tri.rotation = 180
@@ -452,6 +507,7 @@ Now Ayden will show how we tested it."""))
     tri.fill.fore_color.rgb = RED
     tri.line.fill.background()
     plain(tri)
+    # Legend row, then the two explanations side by side.
     text(s, 0.8, 2.9, 1.8, 0.3, [P(R("tripwire page", 13, color=INK2))])
     box(s, 2.75, 2.93, 0.2, 0.2, fill=RED, line=RED, shape=MSO_SHAPE.RECTANGLE)
     text(s, 3.03, 2.9, 2.0, 0.3, [P(R("pinned layer", 13, color=INK2))])
@@ -478,6 +534,7 @@ MADV_SEQUENTIAL hint, which was the strongest kernel-only baseline we found; and
 cgroup capped at 25, 50 or 75 percent of the model, with swap off. Every run started from a cold cache. We
 did 10 runs of each combination in a shuffled order, and we checked that every run generated exactly the same
 text as an uncapped run. All 90 did."""))
+    # Three cards side by side: setup, configurations, fairness.
     cols = [
         ("Setup", ["VCL VM: 4 vCPUs, 7.8 GiB, Linux 6.8", "Qwen2.5-3B Q4_K_M, 2.0 GB, 36 layers",
                    "llama.cpp, fixed prompt, 32 tokens"]),
@@ -491,6 +548,8 @@ text as an uncapped run. All 90 did."""))
             P(R(head, 18, True, RED), after=10)] + [P(R(t, 14), bullet=True, after=8) for t in items])
 
     # 6. Key result  -- Ayden
+    # Speedups quoted on this slide and the last one, computed from the CSVs.
+    # SH_lo..SH_hi: range of LayerPager's per-process speedup over mmap with two models.
     SH_lo = min(SH[("mmap", l, "proc_mean_ms")] / SH[("layerpager", l, "proc_mean_ms")] for l in caps)
     SH_hi = max(SH[("mmap", l, "proc_mean_ms")] / SH[("layerpager", l, "proc_mean_ms")] for l in caps)
     r_mmap = S[("mmap", 50, "mean_ms")] / S[("layerpager", 50, "mean_ms")]
@@ -506,6 +565,8 @@ In our proposal we set three success criteria at the 50 percent cap, and LayerPa
 And its peak memory stayed under the cap in every run. It also reads much less from disk: 37 gigabytes per
 run at 50 percent, against 61 for mmap. We also ran two models sharing one memory budget, and LayerPager
 stayed {SH_lo:.1f} to {SH_hi:.1f} times faster per process."""))
+    # Left: mean ms/token vs. cap for each config, plus the dashed best-case
+    # bound (only LayerPager's line is labeled). Right: the 50% cap's results.
     series = [(NAMES[c], [S[(c, l, "mean_ms")] for l in caps], SERIES[c], dict(labels=(c == "layerpager")))
               for c in ("mmap", "madvise", "layerpager")]
     series.append(("best-case bound", [S[("bound", l, "mean_ms")] for l in caps], INK2,
@@ -518,7 +579,10 @@ stayed {SH_lo:.1f} to {SH_hi:.1f} times faster per process."""))
     text(s, 7.0, 4.75, 2.5, 0.3, [P(R("all at the 50% cap", 12, color=MUTED))])
 
     # 7. The gap  -- Ayden
+    # The -t 4 vs -t 3 experiment (threads_ab.sh): median ms/token per thread
+    # count, for LayerPager under the cap and for computing alone.
     ab = read_csv("results/threads_ab_50.csv")
+
     def ab_med(config, t):
         return st.median(float(r["ms_per_token"]) for r in ab if r["config"] == config and r["threads"] == str(t))
     lp4, lp3 = ab_med("layerpager", 4), ab_med("layerpager", 3)
@@ -540,6 +604,7 @@ pages."""))
     stat(s, 6.3, 3.55, 3.2, f"{lp4 / lp3:.2f}×", "faster with one fewer llama.cpp thread", size=30)
 
     # 8. Demo  -- Ayden
+    # Left: what the video shows. Right: the embedded video, with its poster frame.
     demo = demo_numbers("results/demo_50pct.cast")
     ratio = demo["lp"] / demo["mmap"]
     s = d.slide("Demo: a recorded run", script("Ayden", f"""
@@ -571,7 +636,7 @@ Taylor will wrap up.
     movie.name = "demo video"
 
     # 9. Takeaways  -- Taylor
-    lo, hi = SH_lo, SH_hi
+    # Three big numbers, each with a one-line takeaway.
     s = d.slide("Takeaways", script("Taylor", f"""
 To sum up: because a model reads its weights in a known order, a pager that knows that order beats the
 kernel's general-purpose paging by a wide margin. LayerPager is {r_mmap:.1f} times faster than plain mmap at
@@ -581,7 +646,7 @@ go next.
 
 Thanks. We're happy to take questions."""))
     for i, (big, line) in enumerate(((f"{r_mmap:.1f}×", "faster than plain mmap at a 50% cap"),
-                                     (f"{lo:.1f}–{hi:.1f}×", "faster with two models in one budget"),
+                                     (f"{SH_lo:.1f}–{SH_hi:.1f}×", "faster with two models in one budget"),
                                      ("6.3×", "from the best case: next, avoid the copy"))):
         y = 1.75 + i * 0.95
         text(s, 0.4, y, 2.7, 0.8, [P(R(big, 36, True, RED), align=PP_ALIGN.RIGHT)], anchor=MSO_ANCHOR.MIDDLE)
@@ -590,6 +655,7 @@ Thanks. We're happy to take questions."""))
 
     prs.save(out)
     print(f"wrote {out} ({len(prs.slides)} slides)")
+    # Words of script per speaker, to check the talk is split evenly.
     words = {}
     for sl in prs.slides:
         t = sl.notes_slide.notes_text_frame.text
@@ -599,7 +665,7 @@ Thanks. We're happy to take questions."""))
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Build the LayerPager slides (#28).")
+    ap = argparse.ArgumentParser(description="Build the LayerPager slides.")
     ap.add_argument("--template", default=os.path.join(ROOT, "docs/slides/ncstate-template.potx"))
     ap.add_argument("--out", default=os.path.join(ROOT, "docs/slides/LayerPager.pptx"))
     a = ap.parse_args()
